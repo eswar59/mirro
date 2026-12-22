@@ -1,0 +1,31 @@
+{
+  "name": "mirro",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p apps/web",
+    "dev": "concurrently -k -n sync,web npm:dev:sync npm:dev:web",
+    "dev:sync": "npm run dev -w @mirro/sync",
+    "dev:web": "npm run dev -w @mirro/web",
+    "build": "npm run build -w @mirro/web",
+    "e2e": "playwright test",
+    "db:migrate": "npm run migrate -w @mirro/db"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "concurrently": "^10.1.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
