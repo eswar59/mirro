@@ -1,0 +1,28 @@
+{
+  "name": "@mirro/sync",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --env-file=../../.env src/main.ts",
+    "start": "tsx src/main.ts"
+  },
+  "dependencies": {
+    "@mirro/auth": "^0.0.0",
+    "@mirro/db": "^0.0.0",
+    "@mirro/shared": "^0.0.0",
+    "@mirro/sync-client": "^0.0.0",
+    "drizzle-orm": "^0.45.4",
+    "tsx": "^4.0.0",
+    "ws": "^8.18.0",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.0"
+  },
+  "exports": {
+    "./server": "./src/server.ts"
+  }
+}

@@ -1,0 +1,128 @@
+import { timingSafeEqual } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { bearerToken } from "@mirro/auth";
+import type { Db } from "@mirro/db";
+import {
+  InvalidObjectError,
+  createObject,
+  createObjectSchema,
+  getObject,
+  listObjects,
+  updateObject,
+  updateObjectSchema,
+} from "@mirro/shared";
+import { sql } from "drizzle-orm";
+import { ZodError } from "zod";
+import type { Rooms } from "./rooms";
+
+const MAX_BODY_BYTES = 1024 * 1024;
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+interface Deps {
+  db: Db;
+  rooms: Rooms;
+  internalSecret: string;
+}
+
+interface Result {
+  status: number;
+  body: unknown;
+}
+
+/**
+ * Internal API for the web app and the AI worker. They check the user's role
+ * first; the shared secret proves that the caller is one of our services.
+ */
+export function createHttpHandler(deps: Deps) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const { status, body } = await route(req, deps).catch(toErrorResult);
+    res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+  };
+}
+
+async function route(req: IncomingMessage, { db, rooms, internalSecret }: Deps): Promise<Result> {
+  const path = new URL(req.url ?? "/", "http://sync").pathname;
+  if (req.method === "GET" && path === "/health") return health(db);
+
+  if (!sameSecret(bearerToken(req.headers.authorization), internalSecret)) {
+    throw new HttpError(401, "Unauthorized");
+  }
+  const match = /^\/internal\/boards\/([\w-]+)\/objects(?:\/([^/]+))?$/.exec(path);
+  if (!match) throw new HttpError(404, "Not found");
+  const boardId = match[1]!;
+  const objectId = match[2];
+
+  if (req.method === "GET" && !objectId) {
+    return rooms.use(boardId, async ({ doc }) => ({
+      status: 200,
+      body: { objects: listObjects(doc) },
+    }));
+  }
+  if (req.method === "POST" && !objectId) {
+    const input = createObjectSchema.parse(await readJson(req));
+    return rooms.use(boardId, async (room) => {
+      const id = createObject(room.doc, input);
+      await room.save();
+      return { status: 201, body: { id } };
+    });
+  }
+  if (req.method === "PATCH" && objectId) {
+    const patch = updateObjectSchema.parse(await readJson(req));
+    return rooms.use(boardId, async (room) => {
+      if (!updateObject(room.doc, objectId, patch)) throw new HttpError(404, "Object not found");
+      const updated = getObject(room.doc, objectId);
+      await room.save();
+      return { status: 200, body: updated };
+    });
+  }
+  throw new HttpError(405, "Method not allowed");
+}
+
+async function health(db: Db): Promise<Result> {
+  try {
+    await db.execute(sql`select 1`);
+    return { status: 200, body: { ok: true } };
+  } catch {
+    return { status: 503, body: { ok: false, error: "Database unreachable" } };
+  }
+}
+
+function sameSecret(given: string | null, expected: string): boolean {
+  const a = Buffer.from(given ?? "");
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function readJson(req: AsyncIterable<Buffer>): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new HttpError(413, "Body too large");
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new HttpError(400, "Body is not valid JSON");
+  }
+}
+
+function toErrorResult(error: unknown): Result {
+  if (error instanceof HttpError) return { status: error.status, body: { error: error.message } };
+  if (error instanceof InvalidObjectError) return { status: 400, body: { error: error.message } };
+  if (error instanceof ZodError) {
+    const problems = error.issues.map((i) => [i.path.join("."), i.message].filter(Boolean).join(": "));
+    return { status: 400, body: { error: problems.join("; ") } };
+  }
+  console.error("Internal request failed:", error);
+  return { status: 500, body: { error: "Internal error" } };
+}

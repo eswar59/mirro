@@ -1,0 +1,13 @@
+{
+  "name": "@mirro/sync-client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "@mirro/shared": "^0.0.0",
+    "lib0": "^0.2.0",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
+  }
+}
