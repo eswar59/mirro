@@ -1,0 +1,14 @@
+{
+  "name": "@mirro/auth",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mirro/db": "^0.0.0",
+    "@mirro/shared": "^0.0.0",
+    "jose": "^6.3.1"
+  }
+}
