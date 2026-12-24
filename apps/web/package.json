@@ -1,0 +1,26 @@
+{
+  "name": "@mirro/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "@mirro/auth": "^0.0.0",
+    "@mirro/db": "^0.0.0",
+    "@mirro/shared": "^0.0.0",
+    "@mirro/sync-client": "^0.0.0",
+    "next": "^16.5.3",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "yjs": "^13.6.33"
+  },
+  "devDependencies": {
+    "@mirro/sync": "^0.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0"
+  }
+}

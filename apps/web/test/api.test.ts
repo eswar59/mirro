@@ -1,0 +1,169 @@
+import type { Db } from "@mirro/db";
+import { createTestDb } from "@mirro/db/testing";
+import { type BoardObject, getObject } from "@mirro/shared";
+import { startSyncServer } from "@mirro/sync/server";
+import { BoardClient } from "@mirro/sync-client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { type Api, createApi } from "../src/server/api";
+
+const authSecret = "a".repeat(32);
+const internalSecret = "i".repeat(32);
+
+interface Session {
+  board_id: string;
+  owner_token: string;
+  editor_token: string;
+  commenter_token: string;
+  viewer_token: string;
+}
+
+let db: Db;
+let closeDb: () => Promise<void>;
+let server: Awaited<ReturnType<typeof startSyncServer>>;
+let api: Api;
+let session: Session;
+
+const makeApi = (overrides = {}) =>
+  createApi({
+    db,
+    authSecret,
+    internalSecret,
+    syncHttpUrl: `http://localhost:${server.port}`,
+    evalHooks: true,
+    ...overrides,
+  });
+
+beforeAll(async () => {
+  ({ db, close: closeDb } = await createTestDb());
+  server = await startSyncServer({ db, authSecret, internalSecret, port: 0 });
+  api = makeApi();
+});
+afterAll(async () => {
+  await server.close();
+  await closeDb();
+});
+beforeEach(async () => {
+  session = (await (await api.createEvalSession()).json()) as Session;
+});
+
+function request(token: string | null, method = "GET", body?: unknown): Request {
+  return new Request("http://web/", {
+    method,
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+    body: typeof body === "string" || body === undefined ? body : JSON.stringify(body),
+  });
+}
+const create = (body: unknown, token: string | null = session.editor_token) =>
+  api.createObject(request(token, "POST", body), session.board_id);
+const patch = (id: string, body: unknown, token = session.editor_token) =>
+  api.updateObject(request(token, "PATCH", body), session.board_id, id);
+const list = async (token = session.viewer_token) => {
+  const response = await api.listObjects(request(token), session.board_id);
+  return ((await response.json()) as { objects: BoardObject[] }).objects;
+};
+const newId = async (body: unknown) => ((await (await create(body)).json()) as { id: string }).id;
+
+const sticky = { type: "sticky", x: 1, y: 2, w: 100, h: 80, z: 1, text: "hi" };
+
+describe("eval session", () => {
+  it("returns exactly the keys in the brief", async () => {
+    expect(Object.keys(session).sort()).toEqual([
+      "board_id",
+      "commenter_token",
+      "editor_token",
+      "owner_token",
+      "viewer_token",
+    ]);
+  });
+
+  it("does not exist when the flag is off", async () => {
+    expect((await makeApi({ evalHooks: false }).createEvalSession()).status).toBe(404);
+  });
+});
+
+describe("objects", () => {
+  it("creates, lists and updates", async () => {
+    const response = await create(sticky);
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { id: string };
+    expect(body).toEqual({ id: expect.any(String) });
+    expect(await list()).toEqual([{ id: body.id, ...sticky }]);
+
+    expect((await patch(body.id, { x: 50, text: "bye" })).status).toBe(200);
+    expect(await list()).toEqual([{ id: body.id, ...sticky, x: 50, text: "bye" }]);
+  });
+
+  it("enforces roles", async () => {
+    const id = await newId(sticky);
+    for (const token of [session.owner_token, session.editor_token]) {
+      expect((await create(sticky, token)).status).toBe(201);
+      expect((await patch(id, { x: 9 }, token)).status).toBe(200);
+    }
+    for (const token of [session.commenter_token, session.viewer_token]) {
+      expect((await create(sticky, token)).status).toBe(403);
+      expect((await patch(id, { x: 666 }, token)).status).toBe(403);
+      expect((await api.listObjects(request(token), session.board_id)).status).toBe(200);
+    }
+    expect((await list()).find((o) => o.id === id)?.x).toBe(9);
+  });
+
+  it("answers 401, 403, 404 and 400 in the right cases", async () => {
+    const id = await newId(sticky);
+    const other = (await (await api.createEvalSession()).json()) as Session;
+    expect((await create(sticky, null)).status).toBe(401);
+    expect((await create(sticky, "forged")).status).toBe(401);
+    expect((await create(sticky, other.owner_token)).status).toBe(403);
+    expect((await patch("missing", { x: 1 })).status).toBe(404);
+    expect((await create({ ...sticky, type: "blob" })).status).toBe(400);
+    expect((await create("not json")).status).toBe(400);
+    expect((await patch(id, { x: "far" })).status).toBe(400);
+    expect((await patch(id, { w: -5 })).status).toBe(400);
+  });
+
+  it("answers 503 when the sync server is down", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken = makeApi({ syncHttpUrl: "http://localhost:1" });
+    const response = await broken.listObjects(request(session.viewer_token), session.board_id);
+    expect(response.status).toBe(503);
+    error.mockRestore();
+  });
+});
+
+describe("many users at once", () => {
+  it("keeps all of 100 parallel creates", async () => {
+    const tokens = [session.owner_token, session.editor_token];
+    const responses = await Promise.all(
+      Array.from({ length: 100 }, (_, i) => create({ ...sticky, text: `n${i}` }, tokens[i % 2])),
+    );
+    const ids = await Promise.all(
+      responses.map(async (r) => ((await r.json()) as { id: string }).id),
+    );
+    expect(new Set(ids).size).toBe(100);
+    expect(new Set((await list()).map((o) => o.id))).toEqual(new Set(ids));
+  });
+
+  it("keeps parallel patches to different fields", async () => {
+    const id = await newId(sticky);
+    const changes = [{ x: 11 }, { y: 22 }, { w: 333 }, { h: 444 }, { text: "new" }];
+    await Promise.all(changes.map((change) => patch(id, change)));
+    expect(await list()).toEqual([{ id, ...sticky, ...Object.assign({}, ...changes) }]);
+  });
+
+  it("shows REST writes live to a connected browser, and the reverse", async () => {
+    const client = new BoardClient({
+      url: `ws://localhost:${server.port}`,
+      boardId: session.board_id,
+      token: session.viewer_token,
+    });
+    try {
+      client.connect();
+      await vi.waitFor(() => expect(client.state.connection).toBe("online"));
+      const id = await newId(sticky);
+      await vi.waitFor(() => expect(getObject(client.doc, id)?.text).toBe("hi"));
+      await patch(id, { text: "changed" });
+      await vi.waitFor(() => expect(getObject(client.doc, id)?.text).toBe("changed"));
+    } finally {
+      client.destroy();
+    }
+  });
+});
