@@ -231,3 +231,54 @@ describe("robustness", () => {
     expect((await fetch(`http://localhost:${server.port}/health`)).status).toBe(200);
   });
 });
+
+describe("role changes on open connections", () => {
+  const accessChanged = async (userId: string) =>
+    (
+      await fetch(`http://localhost:${server.port}/internal/users/${userId}/access-changed`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${internalSecret}` },
+      })
+    ).json();
+  const setRole = (role: Role, userId = userIds.editor) =>
+    db.update(schema.workspaceMembers).set({ role }).where(eq(schema.workspaceMembers.userId, userId));
+
+  it("takes edit rights away from a demoted editor at once, without a reconnect", async () => {
+    const [owner, ben] = [await online("owner"), await online("editor")];
+    await setRole("viewer");
+    expect(await accessChanged(userIds.editor)).toEqual({ checked: 1 });
+    await until(() => ben.state.me?.role === "viewer");
+    expect(ben.state.connection).toBe("online");
+
+    // Even a hand-made update on Ben's socket is now ignored by the server.
+    const forged = new Y.Doc();
+    createObject(forged, { type: "rect" });
+    socketOf(ben).send(encodeMessage(Message.Update, Y.encodeStateAsUpdate(forged)));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(count(owner)).toBe(0);
+  });
+
+  it("lets a promoted viewer edit without reconnecting", async () => {
+    const [owner, vic] = [await online("owner"), await online("viewer")];
+    await setRole("editor", userIds.viewer);
+    await accessChanged(userIds.viewer);
+    await until(() => vic.state.me?.role === "editor");
+    createObject(vic.doc, { type: "sticky", text: "now I can" });
+    await until(() => count(owner) === 1);
+  });
+
+  it("disconnects someone who was removed from the board", async () => {
+    const ben = await online("editor");
+    await db.delete(schema.workspaceMembers).where(eq(schema.workspaceMembers.userId, userIds.editor));
+    await accessChanged(userIds.editor);
+    await until(() => ben.state.connection === "denied");
+  });
+
+  it("notices a change even if the notice never arrives", async () => {
+    await server.close();
+    server = await start({ accessCheckMs: 50 });
+    const ben = await online("editor");
+    await setRole("commenter");
+    await until(() => ben.state.me?.role === "commenter");
+  });
+});

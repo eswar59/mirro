@@ -1,14 +1,29 @@
-import { connection } from "next/server";
+import Link from "next/link";
+import { redirect } from "next/navigation";
 import { settings } from "../src/server/context";
+import { currentUser } from "../src/server/pages";
 import { DemoButton } from "./DemoButton";
 
 export default async function Home() {
-  await connection(); // read the settings on each request, not during the build
+  if (await currentUser()) redirect("/boards");
   return (
     <main className="message">
       <h1>Mirro</h1>
       <p>A whiteboard that many people can edit at the same time.</p>
-      {settings().ENABLE_EVAL_HOOKS ? <DemoButton /> : <p>Accounts are coming soon.</p>}
+      <p className="actions">
+        <Link className="button primary" href="/signup">
+          Sign up
+        </Link>
+        <Link className="button" href="/login">
+          Log in
+        </Link>
+      </p>
+      {settings().ENABLE_EVAL_HOOKS && (
+        <>
+          <h2>Or try it without an account</h2>
+          <DemoButton />
+        </>
+      )}
     </main>
   );
 }

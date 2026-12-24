@@ -1,5 +1,5 @@
-import { AccessError, requireAccess } from "@mirro/auth";
-import type { Db } from "@mirro/db";
+import { type Access, AccessError, requireAccess } from "@mirro/auth";
+import { type Db, getBoardAccess } from "@mirro/db";
 import { can } from "@mirro/shared";
 import { CloseCode, Message, type Payload, decodeMessage, encodeMessage } from "@mirro/sync-client";
 import type { WebSocket } from "ws";
@@ -9,6 +9,7 @@ import {
   removeAwarenessStates,
 } from "y-protocols/awareness";
 import * as Y from "yjs";
+import type { Connections } from "./connections";
 import type { Room } from "./room";
 import type { Rooms } from "./rooms";
 
@@ -25,7 +26,10 @@ const CLOSE_CODES = {
 interface Deps {
   db: Db;
   rooms: Rooms;
+  connections: Connections;
   authSecret: string;
+  /** How often an open connection looks up its role again, in case a change notice was missed. */
+  accessCheckMs: number;
 }
 
 export function handleConnection(socket: WebSocket, boardId: string, deps: Deps): void {
@@ -53,14 +57,15 @@ async function join(
   socket: WebSocket,
   boardId: string,
   firstMessage: Uint8Array,
-  { db, rooms, authSecret }: Deps,
+  deps: Deps,
 ): Promise<void> {
+  const { db, rooms, authSecret } = deps;
   const access = await requireAccess(db, authSecret, readToken(firstMessage), boardId, "read");
   const room = await rooms.acquire(boardId);
   const leave = () => rooms.release(boardId);
   if (socket.readyState !== socket.OPEN) return leave();
 
-  attach(socket, room, can(access.role, "edit"), leave);
+  attach(socket, room, access, deps, leave);
   send(socket, Message.Ready, JSON.stringify(access));
   send(socket, Message.StateVector, Y.encodeStateVector(room.doc));
   const present = [...room.awareness.getStates().keys()];
@@ -79,8 +84,10 @@ function readToken(data: Uint8Array): string {
   throw new AccessError(401, "The first message must be the token");
 }
 
-function attach(socket: WebSocket, room: Room, canEdit: boolean, onLeave: () => void): void {
+function attach(socket: WebSocket, room: Room, access: Access, deps: Deps, onLeave: () => void): void {
   const { doc, awareness } = room;
+  let current = access;
+  let canEdit = can(access.role, "edit");
   const cursorIds = new Set<number>();
   let received = 0;
   let alive = true;
@@ -124,6 +131,23 @@ function attach(socket: WebSocket, room: Room, canEdit: boolean, onLeave: () => 
     }
   };
 
+  // Roles live in the database and can change while the socket is open.
+  const recheck = async () => {
+    const now = await getBoardAccess(deps.db, room.boardId, current.userId);
+    if (!now.boardExists || !now.role || now.userName === null) {
+      socket.close(CloseCode.Forbidden, "Your access to this board was removed");
+      return;
+    }
+    if (now.role === current.role && now.userName === current.name) return;
+    current = { userId: current.userId, name: now.userName, role: now.role };
+    canEdit = can(now.role, "edit");
+    send(socket, Message.Ready, JSON.stringify(current));
+  };
+  const stopWatching = deps.connections.add(access.userId, { recheck });
+  const accessTimer = setInterval(() => {
+    recheck().catch((error) => console.error("Access check failed:", (error as Error).message));
+  }, deps.accessCheckMs);
+
   const ping = setInterval(() => {
     if (!alive) return socket.terminate();
     alive = false;
@@ -143,6 +167,8 @@ function attach(socket: WebSocket, room: Room, canEdit: boolean, onLeave: () => 
   });
   socket.once("close", () => {
     clearInterval(ping);
+    clearInterval(accessTimer);
+    stopWatching();
     doc.off("update", onDocUpdate);
     awareness.off("update", onAwarenessUpdate);
     removeAwarenessStates(awareness, [...cursorIds], null);

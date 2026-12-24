@@ -139,3 +139,21 @@ export const aiJobs = pgTable(
   },
   (t) => [index().on(t.status, t.runAfter), index().on(t.boardId)],
 );
+
+/** A link that lets anyone who is logged in join a board with a role. */
+export const shareLinks = pgTable(
+  "share_links",
+  {
+    id: id(),
+    boardId: text("board_id")
+      .notNull()
+      .references(() => boards.id, { onDelete: "cascade" }),
+    role: roleEnum("role").notNull(),
+    /** SHA-256 of the secret in the link. The secret itself is never stored. */
+    tokenHash: text("token_hash").notNull().unique(),
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [index().on(t.boardId)],
+);

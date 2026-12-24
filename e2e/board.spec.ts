@@ -20,7 +20,7 @@ async function newSession(request: APIRequestContext): Promise<Session> {
 async function open(browser: Browser, session: Session, role: Role): Promise<Page> {
   const page = await (await browser.newContext()).newPage();
   await page.goto(`/board/${session.board_id}?token=${session[`${role}_token`]}`);
-  await expect(page.getByRole("status")).toContainText(`(${role}) · Saved`);
+  await expect(page.locator(".status")).toContainText(`(${role}) · Saved`);
   return page;
 }
 
@@ -74,7 +74,7 @@ test("two people draw, type, undo and refresh", async ({ browser, request }, inf
   await expect.poll(async () => (await list(request, session)).find((o) => o.type === "sticky")?.text).toBe("");
   await expectCount(ben, 4);
 
-  await expect(ana.getByRole("status")).toContainText("Saved");
+  await expect(ana.locator(".status")).toContainText("Saved");
   await ana.reload();
   await expectCount(ana, 4);
 });
@@ -103,7 +103,7 @@ test("6 browsers and REST edit at once, one of them offline, and nothing is lost
   );
   const offline = pages[5]!;
   await offline.context().setOffline(true);
-  await expect(offline.getByRole("status")).toContainText("Reconnecting");
+  await expect(offline.locator(".status")).toContainText("Reconnecting");
 
   await Promise.all([
     ...pages.map(async (page, i) => {
@@ -118,7 +118,7 @@ test("6 browsers and REST edit at once, one of them offline, and nothing is lost
       expect(response.ok()).toBe(true);
     }),
   ]);
-  await expect(offline.getByRole("status")).toContainText("Offline");
+  await expect(offline.locator(".status")).toContainText("Offline");
   await offline.context().setOffline(false);
 
   for (const page of pages) await expectCount(page, 60);

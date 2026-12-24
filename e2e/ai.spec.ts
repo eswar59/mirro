@@ -11,7 +11,7 @@ type Session = Record<"board_id" | "owner_token" | "editor_token", string>;
 async function open(browser: Browser, session: Session, role: "owner" | "editor"): Promise<Page> {
   const page = await (await browser.newContext()).newPage();
   await page.goto(`/board/${session.board_id}?token=${session[`${role}_token`]}`);
-  await expect(page.getByRole("status")).toContainText(`(${role}) · Saved`);
+  await expect(page.locator(".status")).toContainText(`(${role}) · Saved`);
   return page;
 }
 const count = async (page: Page) =>

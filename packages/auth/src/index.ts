@@ -64,3 +64,4 @@ export async function requireAccess(
   if (!can(role, permission)) throw new AccessError(403, `A ${role} cannot ${permission} here`);
   return { userId, name: userName, role };
 }
+export * from "./password";

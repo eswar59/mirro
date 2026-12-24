@@ -15,6 +15,7 @@ import {
 } from "@mirro/shared";
 import { sql } from "drizzle-orm";
 import { ZodError } from "zod";
+import type { Connections } from "./connections";
 import type { Rooms } from "./rooms";
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -31,6 +32,7 @@ class HttpError extends Error {
 interface Deps {
   db: Db;
   rooms: Rooms;
+  connections: Connections;
   internalSecret: string;
 }
 
@@ -50,12 +52,16 @@ export function createHttpHandler(deps: Deps) {
   };
 }
 
-async function route(req: IncomingMessage, { db, rooms, internalSecret }: Deps): Promise<Result> {
+async function route(req: IncomingMessage, { db, rooms, connections, internalSecret }: Deps): Promise<Result> {
   const path = new URL(req.url ?? "/", "http://sync").pathname;
   if (req.method === "GET" && path === "/health") return health(db);
 
   if (!sameSecret(bearerToken(req.headers.authorization), internalSecret)) {
     throw new HttpError(401, "Unauthorized");
+  }
+  const user = /^\/internal\/users\/([\w-]+)\/access-changed$/.exec(path);
+  if (user && req.method === "POST") {
+    return { status: 200, body: { checked: await connections.recheckUser(user[1]!) } };
   }
   const run = /^\/internal\/boards\/([\w-]+)\/ai-runs$/.exec(path);
   if (run && req.method === "POST") {

@@ -16,7 +16,8 @@
     "next": "^16.5.3",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "yjs": "^13.6.33"
+    "yjs": "^13.6.33",
+    "zod": "^4.0.0"
   },
   "devDependencies": {
     "@mirro/sync": "^0.0.0",

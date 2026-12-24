@@ -1,6 +1,7 @@
 import { type Access, AccessError, bearerToken, requireAccess, signToken } from "@mirro/auth";
 import { type AiJob, type Db, countActiveJobs, createEvalBoard, enqueueJob, getJob } from "@mirro/db";
 import { type Permission, diagramRequestSchema } from "@mirro/shared";
+import { problem } from "./http";
 
 export interface ApiDeps {
   db: Db;
@@ -133,6 +134,3 @@ function publicJob(job: AiJob) {
   };
 }
 
-function problem(status: number, error: string): Response {
-  return Response.json({ error }, { status });
-}

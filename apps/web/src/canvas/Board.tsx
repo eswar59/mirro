@@ -12,6 +12,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { BoardEditor, type Tool } from "./editor";
+import { SharePanel } from "./SharePanel";
 import { type Point, type Rect, toBoard, toScreen } from "./geometry";
 import { type Cursor, FONT_SIZE, LINE_HEIGHT, PADDING, render } from "./render";
 
@@ -44,12 +45,21 @@ interface Session {
   editor: BoardEditor;
 }
 
-export function Board({ boardId, syncUrl }: { boardId: string; syncUrl: string }) {
+export function Board({
+  boardId,
+  syncUrl,
+  sessionToken,
+}: {
+  boardId: string;
+  syncUrl: string;
+  /** From the login cookie, when the visitor is logged in. A ?token= link wins over it. */
+  sessionToken: string | null;
+}) {
   const [session, setSession] = useState<Session | null>(null);
   const [missingToken, setMissingToken] = useState(false);
 
   useEffect(() => {
-    const token = takeToken(boardId);
+    const token = takeToken(boardId) ?? sessionToken;
     if (!token) {
       setMissingToken(true);
       return;
@@ -67,13 +77,16 @@ export function Board({ boardId, syncUrl }: { boardId: string; syncUrl: string }
       editor.destroy();
       client.destroy();
     };
-  }, [boardId, syncUrl]);
+  }, [boardId, syncUrl, sessionToken]);
 
   if (missingToken) {
     return (
       <main className="message">
-        <h1>You need a link to open this board</h1>
-        <p>Ask the board owner for a link, then open it in this browser.</p>
+        <h1>You need to log in to open this board</h1>
+        <p>
+          <a href={`/login?next=${encodeURIComponent(`/board/${boardId}`)}`}>Log in</a>, or ask the board owner
+          for a link.
+        </p>
       </main>
     );
   }
@@ -96,9 +109,11 @@ function takeToken(boardId: string): string | null {
 }
 
 function Workspace({ boardId, token, client, editor }: Session) {
-  const [aiOpen, setAiOpen] = useState(false);
   useSyncExternalStore(editor.subscribe, () => editor.version, () => 0);
   const state = useSyncExternalStore(client.subscribe, () => client.state, () => client.state);
+  const [panel, setPanel] = useState<"ai" | "share" | null>(null);
+  const toggle = (name: "ai" | "share") => setPanel(panel === name ? null : name);
+  const canManage = state.me !== null && can(state.me.role, "manage");
   useKeyboard(editor);
 
   return (
@@ -132,12 +147,20 @@ function Workspace({ boardId, token, client, editor }: Session) {
           Delete
         </button>
         <span className="divider" />
-        <button type="button" aria-pressed={aiOpen} onClick={() => setAiOpen(!aiOpen)}>
+        <button type="button" aria-pressed={panel === "ai"} onClick={() => toggle("ai")}>
           AI
         </button>
+        {canManage && (
+          <button type="button" aria-pressed={panel === "share"} onClick={() => toggle("share")}>
+            Share
+          </button>
+        )}
       </div>
-      {aiOpen && (
-        <AiPanel boardId={boardId} token={token} editor={editor} onClose={() => setAiOpen(false)} />
+      {panel === "ai" && (
+        <AiPanel boardId={boardId} token={token} editor={editor} onClose={() => setPanel(null)} />
+      )}
+      {panel === "share" && canManage && (
+        <SharePanel boardId={boardId} token={token} onClose={() => setPanel(null)} />
       )}
       <div className="status" role="status">
         {state.me && `${state.me.name} (${state.me.role}) · `}
@@ -293,7 +316,7 @@ function useKeyboard(editor: BoardEditor): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Typing a prompt is not editing the board.
-      if (e.target instanceof Element && e.target.closest(".ai-panel")) return;
+      if (e.target instanceof Element && e.target.closest(".side-panel")) return;
       const command = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
       const undo = command && key === "z" && !e.shiftKey;
@@ -385,8 +408,8 @@ function AiPanel({
 
   const status = problem ?? (job && (job.status === "failed" ? `Failed: ${job.error}` : JOB_LABELS[job.status]));
   return (
-    <aside className="ai-panel" aria-label="AI">
-      <div className="ai-header">
+    <aside className="side-panel" aria-label="AI">
+      <div className="panel-header">
         <h2>AI diagram</h2>
         <button type="button" aria-label="Close the AI panel" onClick={onClose}>
           ×
