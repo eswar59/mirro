@@ -7,40 +7,52 @@ import {
   aiRunsOf,
   compareLayers,
   createObject,
-  deleteObject,
+  deleteObjects,
   getObject,
   listAiRuns,
   listObjects,
   objectsOf,
+  topLayer,
   undoAiRun,
   updateObject,
 } from "@mirro/shared";
 import * as Y from "yjs";
+import { type ClipObject, parseClip, pasteInputs, toClip } from "./clipboard";
 import {
   type Camera,
   type Handle,
   MIN_ZOOM,
   type Point,
   type Rect,
+  boundsOf,
+  contentsOf,
   handleAt,
   hitTest,
+  inside,
   rectBetween,
   resize,
+  scaleRect,
   toBoard,
+  unionOf,
   zoomAt,
 } from "./geometry";
 
 export type Tool = "select" | "hand" | ObjectType;
 
+type Starts = Map<string, BoardObject>;
+
 type Gesture =
   | { kind: "pan"; startCamera: Camera; startScreen: Point }
-  | { kind: "move"; id: string; start: BoardObject; from: Point }
-  | { kind: "resize"; id: string; start: Rect; handle: Handle; from: Point }
+  | { kind: "move"; starts: Starts; from: Point }
+  | { kind: "resize"; starts: Starts; box: Rect; handle: Handle; from: Point }
+  | { kind: "box"; from: Point; to: Point; keep: ReadonlySet<string> }
   | { kind: "create"; type: ObjectType; from: Point; to: Point };
 
 const HIT_PIXELS = 8;
 const CLICK_PIXELS = 4;
 const SHOW_MARGIN = 80;
+/** How far each paste or duplicate lands from the last one. */
+const PASTE_STEP = 20;
 /** Undoing an AI run is not in anyone's Ctrl+Z history: it is its own action. */
 const AI_UNDO = "ai-undo";
 
@@ -54,6 +66,19 @@ export const DEFAULTS: Record<ObjectType, { w: number; h: number; color: string 
   frame: { w: 480, h: 320, color: "#ffffff" },
 };
 
+export const COLORS = [
+  { name: "Yellow", value: "#ffe066" },
+  { name: "Orange", value: "#ffc078" },
+  { name: "Red", value: "#ffa8a8" },
+  { name: "Pink", value: "#fcc2d7" },
+  { name: "Purple", value: "#d0bfff" },
+  { name: "Blue", value: "#d0ebff" },
+  { name: "Green", value: "#d3f9d8" },
+  { name: "Grey", value: "#dee2e6" },
+  { name: "White", value: "#ffffff" },
+  { name: "Black", value: "#212529" },
+] as const;
+
 /**
  * What the canvas does, without React or the DOM, so that tests can drive it.
  * Every change is written to the Y.Doc straight away; sync takes it from there.
@@ -61,7 +86,7 @@ export const DEFAULTS: Record<ObjectType, { w: number; h: number; color: string 
 export class BoardEditor {
   camera: Camera = { x: 0, y: 0, zoom: 1 };
   tool: Tool = "select";
-  selectedId: string | null = null;
+  selectedIds: ReadonlySet<string> = new Set();
   editingId: string | null = null;
   canEdit = false;
   /** Goes up on every change, so the UI knows when to redraw. */
@@ -76,6 +101,9 @@ export class BoardEditor {
   private readonly listeners = new Set<() => void>();
   /** Marks edits made here. Undo tracks only these, never other people's. */
   private readonly origin = {};
+  /** Copied here too, for when the system clipboard is not available. */
+  private clipboard: string | null = null;
+  private pastes = { text: "", count: 0 };
 
   constructor(readonly doc: Y.Doc) {
     for (const object of listObjects(doc)) this.objects.set(object.id, object);
@@ -109,8 +137,30 @@ export class BoardEditor {
 
   lookup = (id: string): BoardObject | undefined => this.objects.get(id);
 
+  /** The selected objects, back to front. */
+  get selection(): BoardObject[] {
+    return this.ordered.filter((o) => this.selectedIds.has(o.id));
+  }
+
+  /** The one selected object, when exactly one is selected. */
   get selected(): BoardObject | undefined {
-    return this.selectedId ? this.objects.get(this.selectedId) : undefined;
+    return this.selectedIds.size === 1 ? this.objects.get([...this.selectedIds][0]!) : undefined;
+  }
+
+  get selectedId(): string | null {
+    return this.selected?.id ?? null;
+  }
+
+  /** The box with resize handles: one shape, or the outline of several objects. Null for a lone connector. */
+  get selectionBox(): Rect | null {
+    const { selection } = this;
+    if (selection.length === 1 && selection[0]!.type === "connector") return null;
+    return unionOf(selection.map((o) => boundsOf(o, this.lookup)));
+  }
+
+  /** The rectangle being dragged to select, if any. */
+  get marquee(): Rect | null {
+    return this.gesture?.kind === "box" ? rectBetween(this.gesture.from, this.gesture.to) : null;
   }
 
   /** The shape being drawn, before the mouse button is released. */
@@ -135,10 +185,26 @@ export class BoardEditor {
     this.changed();
   }
 
-  pointerDown(screen: Point): void {
+  select(ids: Iterable<string>): void {
+    this.selectedIds = new Set([...ids].filter((id) => this.objects.has(id)));
+    this.changed();
+  }
+
+  selectAll(): void {
+    this.stopEditing();
+    this.select(this.objects.keys());
+  }
+
+  clearSelection(): void {
+    this.stopEditing();
+    this.select([]);
+  }
+
+  /** `add`: Shift is held, so the selection grows (or shrinks) instead of being replaced. */
+  pointerDown(screen: Point, { add = false }: { add?: boolean } = {}): void {
     this.stopEditing();
     const p = toBoard(this.camera, screen);
-    this.gesture = this.beginGesture(screen, p);
+    this.gesture = this.beginGesture(screen, p, add);
     this.changed();
   }
 
@@ -146,6 +212,8 @@ export class BoardEditor {
     const { gesture } = this;
     if (!gesture) return;
     const p = toBoard(this.camera, screen);
+    const dx = Math.round(p.x - ("from" in gesture ? gesture.from.x : 0));
+    const dy = Math.round(p.y - ("from" in gesture ? gesture.from.y : 0));
     switch (gesture.kind) {
       case "pan": {
         const { startCamera, startScreen } = gesture;
@@ -157,19 +225,18 @@ export class BoardEditor {
         break;
       }
       case "move":
-        this.update(gesture.id, {
-          x: Math.round(gesture.start.x + p.x - gesture.from.x),
-          y: Math.round(gesture.start.y + p.y - gesture.from.y),
-        });
+        this.moveFrom(gesture.starts, dx, dy);
         break;
       case "resize": {
-        const next = resize(
-          gesture.start,
-          gesture.handle,
-          Math.round(p.x - gesture.from.x),
-          Math.round(p.y - gesture.from.y),
-        );
-        this.update(gesture.id, next);
+        const box = resize(gesture.box, gesture.handle, dx, dy);
+        this.applyAll(gesture.starts, (start) => scaleRect(start, gesture.box, box));
+        break;
+      }
+      case "box": {
+        gesture.to = p;
+        const area = rectBetween(gesture.from, p);
+        const caught = this.ordered.filter((o) => inside(boundsOf(o, this.lookup), area)).map((o) => o.id);
+        this.selectedIds = new Set([...gesture.keep, ...caught]);
         break;
       }
       case "create":
@@ -204,7 +271,7 @@ export class BoardEditor {
     const object = this.objects.get(id);
     if (!this.canEdit || !object || object.type === "connector") return;
     this.startStep();
-    this.selectedId = id;
+    this.selectedIds = new Set([id]);
     this.editingId = id;
     this.changed();
   }
@@ -219,10 +286,81 @@ export class BoardEditor {
     this.update(id, { text });
   }
 
+  /** Also deletes connectors attached to what is deleted. */
   deleteSelected(): void {
-    if (!this.canEdit || !this.selectedId) return;
+    if (!this.canEdit || this.selectedIds.size === 0) return;
     this.startStep();
-    deleteObject(this.doc, this.selectedId, this.origin);
+    deleteObjects(this.doc, this.selectedIds, this.origin);
+  }
+
+  /** The arrow keys: moves the selection, and what is inside selected frames. */
+  nudge(dx: number, dy: number): void {
+    if (!this.canEdit || this.selectedIds.size === 0) return;
+    this.startStep();
+    this.moveFrom(this.movingSet(), dx, dy);
+  }
+
+  setColor(color: string): void {
+    if (!this.canEdit || this.selectedIds.size === 0) return;
+    this.startStep();
+    this.doc.transact(() => {
+      for (const id of this.selectedIds) updateObject(this.doc, id, { color }, this.origin);
+    }, this.origin);
+  }
+
+  /** In front of everything, keeping their order among themselves. */
+  bringToFront(): void {
+    const top = topLayer(this.doc);
+    this.relayer((i) => top + 1 + i);
+  }
+
+  /** Behind everything else (frames always stay at the very back). */
+  sendToBack(): void {
+    const bottom = Math.min(0, ...this.ordered.map((o) => o.z));
+    const count = this.selectedIds.size;
+    this.relayer((i) => bottom - count + i);
+  }
+
+  /** The selection as clipboard text. Selected frames bring their contents along. */
+  copy(): string | null {
+    const objects = this.copySet();
+    if (objects.length === 0) return null;
+    this.clipboard = toClip(objects, this.lookup);
+    this.pastes = { text: this.clipboard, count: 0 };
+    return this.clipboard;
+  }
+
+  cut(): string | null {
+    if (!this.canEdit) return null;
+    const text = this.copy();
+    this.deleteSelected();
+    return text;
+  }
+
+  /**
+   * Our objects become new copies; any other text becomes a sticky note around
+   * the screen point `at`. Each paste of the same copy lands a little further along.
+   * Without text (no system clipboard), what was last copied here is pasted.
+   */
+  paste(clipboardText?: string | null, at?: Point): void {
+    const text = clipboardText || this.clipboard;
+    if (!this.canEdit || !text) return;
+    const clip = parseClip(text);
+    if (!clip) {
+      const note = text.trim().slice(0, 10_000);
+      if (note) this.pasteObjects([{ id: "note", type: "sticky", text: note, ...this.noteAt(at) }], { x: 0, y: 0 });
+      return;
+    }
+    this.pastes = this.pastes.text === text ? { text, count: this.pastes.count + 1 } : { text, count: 1 };
+    const step = this.pastes.count * PASTE_STEP;
+    this.pasteObjects(clip, { x: step, y: step });
+  }
+
+  duplicate(): void {
+    const objects = this.copySet();
+    if (!this.canEdit || objects.length === 0) return;
+    const clip = parseClip(toClip(objects, this.lookup));
+    if (clip) this.pasteObjects(clip, { x: PASTE_STEP, y: PASTE_STEP });
   }
 
   undo(): void {
@@ -233,24 +371,119 @@ export class BoardEditor {
     if (this.canEdit) this.undoManager.redo();
   }
 
-  private beginGesture(screen: Point, p: Point): Gesture {
+  private beginGesture(screen: Point, p: Point, add: boolean): Gesture {
     const pan: Gesture = { kind: "pan", startCamera: this.camera, startScreen: screen };
     if (this.tool === "hand") return pan;
     if (this.tool !== "select") return { kind: "create", type: this.tool, from: p, to: p };
 
-    const { selected } = this;
-    if (this.canEdit && selected && selected.type !== "connector") {
-      const handle = handleAt(selected, p, HIT_PIXELS / this.camera.zoom);
+    const box = this.selectionBox;
+    if (this.canEdit && box && !add) {
+      const handle = handleAt(box, p, HIT_PIXELS / this.camera.zoom);
       if (handle) {
         this.startStep();
-        return { kind: "resize", id: selected.id, start: selected, handle, from: p };
+        return { kind: "resize", starts: this.snapshot(this.selectedIds), box, handle, from: p };
       }
     }
     const hit = this.hit(p);
-    this.selectedId = hit?.id ?? null;
-    if (!hit || !this.canEdit) return pan;
+    if (!hit) {
+      if (!add) this.selectedIds = new Set();
+      // Dragging an empty spot selects with a box. People who may only look pan instead.
+      return this.canEdit ? { kind: "box", from: p, to: p, keep: new Set(this.selectedIds) } : pan;
+    }
+    if (add) {
+      const next = new Set(this.selectedIds);
+      if (next.has(hit.id)) next.delete(hit.id);
+      else next.add(hit.id);
+      this.selectedIds = next;
+      if (!next.has(hit.id)) return pan;
+    } else if (!this.selectedIds.has(hit.id)) {
+      this.selectedIds = new Set([hit.id]);
+    }
+    if (!this.canEdit) return pan;
     this.startStep();
-    return { kind: "move", id: hit.id, start: hit, from: p };
+    return { kind: "move", starts: this.movingSet(), from: p };
+  }
+
+  /**
+   * What moves with the selection: the selected objects and everything inside
+   * selected frames. A Set, so an object inside a frame that is also selected
+   * still moves only once.
+   */
+  private movingSet(): Starts {
+    const ids = new Set(this.selectedIds);
+    for (const object of this.selection) {
+      if (object.type !== "frame") continue;
+      for (const inner of contentsOf(object, this.ordered, this.lookup)) ids.add(inner.id);
+    }
+    // A connector with both ends attached follows its objects by itself.
+    for (const id of ids) {
+      const o = this.objects.get(id);
+      if (o?.type === "connector" && o.from && o.to && this.objects.has(o.from) && this.objects.has(o.to)) {
+        ids.delete(id);
+      }
+    }
+    return this.snapshot(ids);
+  }
+
+  /** What a copy takes: the selection, frame contents, and connectors whose both ends are in it. */
+  private copySet(): BoardObject[] {
+    const ids = new Set([...this.selectedIds, ...this.movingSet().keys()]);
+    for (const o of this.ordered) {
+      if (o.type === "connector" && o.from && o.to && ids.has(o.from) && ids.has(o.to)) ids.add(o.id);
+    }
+    return this.ordered.filter((o) => ids.has(o.id));
+  }
+
+  private snapshot(ids: Iterable<string>): Starts {
+    const starts: Starts = new Map();
+    for (const id of ids) {
+      const object = this.objects.get(id);
+      if (object) starts.set(id, object);
+    }
+    return starts;
+  }
+
+  private moveFrom(starts: Starts, dx: number, dy: number): void {
+    this.applyAll(starts, (start) => ({ x: start.x + dx, y: start.y + dy }));
+  }
+
+  /** One change per object, all in one transaction, so others see the group move together. */
+  private applyAll(starts: Starts, patch: (start: BoardObject) => UpdateObjectInput): void {
+    if (!this.canEdit) return;
+    this.doc.transact(() => {
+      for (const [id, start] of starts) {
+        // False means someone deleted it while we were working on it.
+        if (!updateObject(this.doc, id, patch(start), this.origin)) starts.delete(id);
+      }
+    }, this.origin);
+    if (starts.size === 0) this.gesture = null;
+  }
+
+  private relayer(z: (index: number) => number): void {
+    const { selection } = this;
+    if (!this.canEdit || selection.length === 0) return;
+    this.startStep();
+    this.doc.transact(() => {
+      selection.forEach((o, i) => updateObject(this.doc, o.id, { z: z(i) }, this.origin));
+    }, this.origin);
+  }
+
+  /** One transaction, so one undo step and one update for everyone. */
+  private pasteObjects(clip: readonly ClipObject[], offset: Point): void {
+    const items = pasteInputs(clip, offset);
+    const top = topLayer(this.doc);
+    this.startStep();
+    this.doc.transact(() => {
+      items.forEach(({ id, input }, i) => createObject(this.doc, { ...input, z: top + 1 + i }, this.origin, id));
+    }, this.origin);
+    this.tool = "select";
+    this.select(items.map((item) => item.id));
+  }
+
+  private noteAt(at: Point | undefined): Rect {
+    const { w, h } = DEFAULTS.sticky;
+    const c = toBoard(this.camera, at ?? { x: 400, y: 300 });
+    return { x: Math.round(c.x - w / 2), y: Math.round(c.y - h / 2), w, h };
   }
 
   private finishCreate({ type, from, to }: { type: ObjectType; from: Point; to: Point }): void {
@@ -273,7 +506,7 @@ export class BoardEditor {
 
     this.startStep();
     const id = createObject(this.doc, input, this.origin);
-    this.selectedId = id;
+    this.selectedIds = new Set([id]);
     this.tool = "select";
     // A new undo step, so undo first removes the typing and then the object.
     if (type === "sticky" || type === "text") this.startEditing(id);
@@ -329,7 +562,9 @@ export class BoardEditor {
       else this.objects.delete(id);
     }
     this.sorted = null;
-    if (this.selectedId && !this.objects.has(this.selectedId)) this.selectedId = null;
+    if ([...this.selectedIds].some((id) => !this.objects.has(id))) {
+      this.selectedIds = new Set([...this.selectedIds].filter((id) => this.objects.has(id)));
+    }
     if (this.editingId && !this.objects.has(this.editingId)) this.editingId = null;
     this.changed();
   };

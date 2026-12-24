@@ -96,6 +96,36 @@ button[aria-pressed="true"] {
 .notice[role="alert"] {
   color: #5c3d00;
 }
+.selection-bar {
+  position: absolute;
+  bottom: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding: 6px 8px;
+  border: 1px solid #dee2e6;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 8%);
+  font-size: 13px;
+}
+.selection-bar .divider {
+  align-self: stretch;
+}
+.selection-bar .muted {
+  margin: 0 6px;
+}
+.swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid #adb5bd;
+  border-radius: 50%;
+  cursor: pointer;
+}
 .status {
   bottom: 12px;
   padding: 6px 12px;

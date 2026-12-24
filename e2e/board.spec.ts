@@ -93,6 +93,47 @@ test("a viewer sees changes live but cannot edit", async ({ browser, request }) 
   expect((await list(request, session))[0]).toMatchObject({ x: 300, y: 300 });
 });
 
+test("box select, move a group, copy and paste, colour, and delete with connectors", async ({
+  browser,
+  request,
+}) => {
+  const session = await newSession(request);
+  const ana = await open(browser, session, "owner");
+  const ben = await open(browser, session, "editor");
+  await draw(ana, "Rectangle", [200, 200], [320, 280]);
+  await draw(ana, "Rectangle", [450, 200], [570, 280]);
+  await draw(ana, "Connector", [260, 240], [510, 240]);
+  await expectCount(ben, 3);
+
+  // An empty spot: a box around all three selects them.
+  await ana.mouse.move(150, 150);
+  await ana.mouse.down();
+  await ana.mouse.move(650, 330, { steps: 5 });
+  await ana.mouse.up();
+  await expect(ana.getByRole("toolbar", { name: "Selection" })).toContainText("3 objects");
+
+  // Dragging one of them moves the group.
+  await ana.mouse.move(260, 240);
+  await ana.mouse.down();
+  await ana.mouse.move(260, 400, { steps: 5 });
+  await ana.mouse.up();
+  await expect.poll(async () => (await list(request, session)).filter((o) => o.type === "rect").map((o) => o.y)).toEqual([360, 360]);
+
+  await ana.keyboard.press("Control+C");
+  await ana.keyboard.press("Control+V");
+  await expectCount(ben, 6);
+  await ana.getByRole("button", { name: "Colour: Red" }).click();
+  await expect.poll(async () => (await list(request, session)).filter((o) => (o as Item & { color?: string }).color === "#ffa8a8").length).toBe(3);
+
+  // Deleting one original rectangle also deletes the arrow attached to it.
+  await ana.keyboard.press("Escape");
+  await ana.mouse.click(205, 365);
+  await ana.keyboard.press("Delete");
+  await expectCount(ben, 4);
+  await ana.keyboard.press("Control+Z");
+  await expectCount(ben, 6);
+});
+
 /** Rows the page has kept in IndexedDB for this board. Only call it after the app opened the database. */
 const storedRows = (page: Page, boardId: string) =>
   page.evaluate(

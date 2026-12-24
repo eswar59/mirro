@@ -5,6 +5,7 @@ import {
   compareLayers,
   createObject,
   deleteObject,
+  deleteObjects,
   getObject,
   listObjects,
   objectsOf,
@@ -159,5 +160,27 @@ describe("merging", () => {
     updateObject(a, id, { text: after });
     sync(a, b);
     expect(getObject(b, id)?.text).toBe(after);
+  });
+});
+
+describe("deleting several objects", () => {
+  it("also deletes the connectors attached to them, and nothing else", () => {
+    const doc = new Y.Doc();
+    const a = createObject(doc, { type: "rect" });
+    const b = createObject(doc, { type: "rect" });
+    const ab = createObject(doc, { type: "connector", from: a, to: b });
+    const fromB = createObject(doc, { type: "connector", from: b });
+    const loose = createObject(doc, { type: "connector" });
+    expect(deleteObjects(doc, [a, "missing"])).toBe(2);
+    expect(listObjects(doc).map((o) => o.id).sort()).toEqual([b, fromB, loose].sort());
+  });
+
+  it("is one change, so it reaches other people together", () => {
+    const doc = new Y.Doc();
+    const ids = [createObject(doc, { type: "rect" }), createObject(doc, { type: "rect" })];
+    let updates = 0;
+    doc.on("update", () => updates++);
+    deleteObjects(doc, ids);
+    expect(updates).toBe(1);
   });
 });

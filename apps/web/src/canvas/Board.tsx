@@ -11,20 +11,20 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { BoardEditor, type Tool } from "./editor";
+import { BoardEditor, COLORS, type Tool } from "./editor";
 import { SharePanel } from "./SharePanel";
 import { type Point, type Rect, toBoard, toScreen } from "./geometry";
 import { type Cursor, FONT_SIZE, LINE_HEIGHT, PADDING, render } from "./render";
 
-const TOOLS: { tool: Tool; label: string }[] = [
-  { tool: "select", label: "Select" },
-  { tool: "hand", label: "Hand" },
-  { tool: "sticky", label: "Sticky" },
-  { tool: "rect", label: "Rectangle" },
-  { tool: "ellipse", label: "Ellipse" },
-  { tool: "text", label: "Text" },
-  { tool: "connector", label: "Connector" },
-  { tool: "frame", label: "Frame" },
+const TOOLS: { tool: Tool; label: string; key: string }[] = [
+  { tool: "select", label: "Select", key: "v" },
+  { tool: "hand", label: "Hand", key: "h" },
+  { tool: "sticky", label: "Sticky", key: "s" },
+  { tool: "rect", label: "Rectangle", key: "r" },
+  { tool: "ellipse", label: "Ellipse", key: "o" },
+  { tool: "text", label: "Text", key: "t" },
+  { tool: "connector", label: "Connector", key: "l" },
+  { tool: "frame", label: "Frame", key: "f" },
 ];
 const CURSOR_COLORS = ["#e03131", "#2f9e44", "#1971c2", "#9c36b5", "#e8590c", "#0c8599"];
 const CURSOR_INTERVAL_MS = 40;
@@ -146,10 +146,11 @@ function Workspace({
         </div>
       )}
       <div className="toolbar" role="toolbar" aria-label="Tools">
-        {TOOLS.map(({ tool, label }) => (
+        {TOOLS.map(({ tool, label, key }) => (
           <button
             key={tool}
             type="button"
+            title={`${label} (${key.toUpperCase()})`}
             aria-pressed={editor.tool === tool}
             disabled={!editor.canEdit && isShape(tool)}
             onClick={() => editor.setTool(tool)}
@@ -158,15 +159,16 @@ function Workspace({
           </button>
         ))}
         <span className="divider" />
-        <button type="button" disabled={!editor.canEdit} onClick={() => editor.undo()}>
+        <button type="button" title="Undo (Ctrl+Z)" disabled={!editor.canEdit} onClick={() => editor.undo()}>
           Undo
         </button>
-        <button type="button" disabled={!editor.canEdit} onClick={() => editor.redo()}>
+        <button type="button" title="Redo (Ctrl+Y)" disabled={!editor.canEdit} onClick={() => editor.redo()}>
           Redo
         </button>
         <button
           type="button"
-          disabled={!editor.canEdit || !editor.selectedId}
+          title="Delete (Del)"
+          disabled={!editor.canEdit || editor.selectedIds.size === 0}
           onClick={() => editor.deleteSelected()}
         >
           Delete
@@ -181,6 +183,7 @@ function Workspace({
           </button>
         )}
       </div>
+      {editor.canEdit && editor.selectedIds.size > 0 && <SelectionBar editor={editor} />}
       {panel === "ai" && (
         <AiPanel boardId={boardId} token={token} editor={editor} onClose={() => setPanel(null)} />
       )}
@@ -196,6 +199,37 @@ function Workspace({
 }
 
 const isShape = (tool: Tool): tool is ObjectType => tool !== "select" && tool !== "hand";
+
+/** Colour and layer order for what is selected. */
+function SelectionBar({ editor }: { editor: BoardEditor }) {
+  const count = editor.selectedIds.size;
+  return (
+    <div className="selection-bar" role="toolbar" aria-label="Selection">
+      <span className="muted">{count === 1 ? "1 object" : `${count} objects`}</span>
+      {COLORS.map(({ name, value }) => (
+        <button
+          key={value}
+          type="button"
+          className="swatch"
+          aria-label={`Colour: ${name}`}
+          title={name}
+          style={{ background: value }}
+          onClick={() => editor.setColor(value)}
+        />
+      ))}
+      <span className="divider" />
+      <button type="button" title="Bring to front (Ctrl+])" onClick={() => editor.bringToFront()}>
+        Front
+      </button>
+      <button type="button" title="Send to back (Ctrl+[)" onClick={() => editor.sendToBack()}>
+        Back
+      </button>
+      <button type="button" title="Duplicate (Ctrl+D)" onClick={() => editor.duplicate()}>
+        Duplicate
+      </button>
+    </div>
+  );
+}
 
 function statusText({ connection, saved, onDevice }: SyncState): string {
   if (connection === "denied") return "You do not have access to this board";
@@ -264,7 +298,7 @@ function Canvas({ client, editor }: Pick<Session, "client" | "editor">) {
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.currentTarget.setPointerCapture(e.pointerId);
-        editor.pointerDown(positionOf(e.nativeEvent, e.currentTarget));
+        editor.pointerDown(positionOf(e.nativeEvent, e.currentTarget), { add: e.shiftKey });
       }}
       onPointerMove={(e) => {
         const screen = positionOf(e.nativeEvent, e.currentTarget);
@@ -334,6 +368,24 @@ function TextBox({ editor }: { editor: BoardEditor }) {
   );
 }
 
+/** Keys typed into a field are text, not board commands. */
+function isTyping(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    (target instanceof HTMLElement && target.isContentEditable)
+  );
+}
+
+const TOOL_KEYS = new Map(TOOLS.map(({ tool, key }) => [key, tool]));
+const NUDGE: Record<string, [number, number]> = {
+  arrowleft: [-1, 0],
+  arrowright: [1, 0],
+  arrowup: [0, -1],
+  arrowdown: [0, 1],
+};
+
 function useKeyboard(editor: BoardEditor): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -350,16 +402,69 @@ function useKeyboard(editor: BoardEditor): void {
         else editor.redo();
         return;
       }
-      if (e.target instanceof HTMLTextAreaElement) return;
-      if (key === "delete" || key === "backspace") {
-        e.preventDefault();
-        editor.deleteSelected();
-      } else if (key === "escape") {
-        editor.setTool("select");
+      if (isTyping(e.target)) return;
+      const done = () => e.preventDefault();
+      if (command) {
+        if (key === "a") editor.selectAll();
+        else if (key === "d") editor.duplicate();
+        else if (key === "]") editor.bringToFront();
+        else if (key === "[") editor.sendToBack();
+        else return;
+        return done();
       }
+      if (e.altKey) return;
+      const nudge = NUDGE[key];
+      if (nudge) {
+        const step = e.shiftKey ? 10 : 1;
+        editor.nudge(nudge[0] * step, nudge[1] * step);
+        return done();
+      }
+      if (key === "delete" || key === "backspace") {
+        editor.deleteSelected();
+        return done();
+      }
+      if (key === "escape") {
+        editor.setTool("select");
+        editor.clearSelection();
+        return;
+      }
+      if (key === "enter" && editor.selectedId) {
+        editor.startEditing(editor.selectedId);
+        return done();
+      }
+      const tool = TOOL_KEYS.get(key);
+      if (tool && !e.shiftKey) editor.setTool(tool);
+    };
+    // The browser fires these for Ctrl+C, Ctrl+X and Ctrl+V, with access to the system clipboard.
+    const onCopy = (e: ClipboardEvent) => {
+      if (isTyping(e.target)) return;
+      const text = editor.copy();
+      if (!text) return;
+      e.preventDefault();
+      e.clipboardData?.setData("text/plain", text);
+    };
+    const onCut = (e: ClipboardEvent) => {
+      if (isTyping(e.target)) return;
+      const text = editor.cut();
+      if (!text) return;
+      e.preventDefault();
+      e.clipboardData?.setData("text/plain", text);
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      if (isTyping(e.target)) return;
+      e.preventDefault();
+      editor.paste(e.clipboardData?.getData("text/plain"), { x: window.innerWidth / 2, y: window.innerHeight / 2 });
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("copy", onCopy);
+    document.addEventListener("cut", onCut);
+    document.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("copy", onCopy);
+      document.removeEventListener("cut", onCut);
+      document.removeEventListener("paste", onPaste);
+    };
   }, [editor]);
 }
 

@@ -95,7 +95,30 @@ export function deleteObject(doc: Y.Doc, id: string, origin?: unknown): boolean 
   return true;
 }
 
-function topLayer(doc: Y.Doc): number {
+/**
+ * Deletes the objects, and every connector attached to one of them: an arrow
+ * that points at nothing would be left behind. Returns how many were deleted.
+ */
+export function deleteObjects(doc: Y.Doc, ids: Iterable<string>, origin?: unknown): number {
+  const objects = objectsOf(doc);
+  const gone = new Set(ids);
+  for (const [id, map] of objects.entries()) {
+    if (!(map instanceof Y.Map) || map.get("type") !== "connector") continue;
+    if (gone.has(map.get("from") as string) || gone.has(map.get("to") as string)) gone.add(id);
+  }
+  let count = 0;
+  doc.transact(() => {
+    for (const id of gone) {
+      if (objects.has(id)) {
+        objects.delete(id);
+        count++;
+      }
+    }
+  }, origin);
+  return count;
+}
+
+export function topLayer(doc: Y.Doc): number {
   let top = 0;
   for (const map of objectsOf(doc).values()) {
     const z = map instanceof Y.Map ? map.get("z") : 0;

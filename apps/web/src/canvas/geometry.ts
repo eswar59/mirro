@@ -21,6 +21,8 @@ export type Lookup = (id: string) => BoardObject | undefined;
 export const MIN_ZOOM = 0.05;
 export const MAX_ZOOM = 8;
 export const MIN_SIZE = 20;
+/** Frames are grabbed by their title strip (above the frame) or their border, so a drag inside starts a box select. */
+export const FRAME_TITLE = 24;
 export const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
 export type Handle = (typeof HANDLES)[number];
 
@@ -51,6 +53,46 @@ export const rectBetween = (a: Point, b: Point): Rect => ({
 
 export const intersects = (a: Rect, b: Rect): boolean =>
   a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
+
+/** True when `inner` lies completely inside `outer`. */
+export const inside = (inner: Rect, outer: Rect): boolean =>
+  inner.x >= outer.x &&
+  inner.y >= outer.y &&
+  inner.x + inner.w <= outer.x + outer.w &&
+  inner.y + inner.h <= outer.y + outer.h;
+
+/** The smallest rectangle around all of them, or null for none. */
+export function unionOf(rects: Iterable<Rect>): Rect | null {
+  let box: { left: number; top: number; right: number; bottom: number } | null = null;
+  for (const r of rects) {
+    box = box
+      ? {
+          left: Math.min(box.left, r.x),
+          top: Math.min(box.top, r.y),
+          right: Math.max(box.right, r.x + r.w),
+          bottom: Math.max(box.bottom, r.y + r.h),
+        }
+      : { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
+  }
+  return box && { x: box.left, y: box.top, w: box.right - box.left, h: box.bottom - box.top };
+}
+
+/** Where `r` ends up when the box `from` is stretched to `to`. Used to resize a group. */
+export function scaleRect(r: Rect, from: Rect, to: Rect): Rect {
+  const sx = from.w === 0 ? 1 : to.w / from.w;
+  const sy = from.h === 0 ? 1 : to.h / from.h;
+  return {
+    x: Math.round(to.x + (r.x - from.x) * sx),
+    y: Math.round(to.y + (r.y - from.y) * sy),
+    w: Math.round(r.w * sx),
+    h: Math.round(r.h * sy),
+  };
+}
+
+/** Everything lying completely inside the frame, frames inside it and their contents included. */
+export function contentsOf(frame: BoardObject, objects: readonly BoardObject[], lookup: Lookup): BoardObject[] {
+  return objects.filter((o) => o.id !== frame.id && inside(boundsOf(o, lookup), frame));
+}
 
 const center = (r: Rect): Point => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
 
@@ -102,6 +144,13 @@ export function distanceToLine(p: Point, { from, to }: Line): number {
 function contains(object: BoardObject, p: Point, tolerance: number, lookup: Lookup): boolean {
   if (object.type === "connector") {
     return distanceToLine(p, connectorLine(object, lookup)) <= tolerance;
+  }
+  if (object.type === "frame") {
+    const { x, y, w, h } = object;
+    const title = p.x >= x && p.x <= x + w && p.y >= y - FRAME_TITLE && p.y <= y;
+    const outer = p.x >= x - tolerance && p.x <= x + w + tolerance && p.y >= y - tolerance && p.y <= y + h + tolerance;
+    const inner = p.x > x + tolerance && p.x < x + w - tolerance && p.y > y + tolerance && p.y < y + h - tolerance;
+    return title || (outer && !inner);
   }
   if (object.type === "ellipse") {
     const c = center(object);

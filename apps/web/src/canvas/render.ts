@@ -144,17 +144,32 @@ function drawDraft(ctx: CanvasRenderingContext2D, { draft, camera }: BoardEditor
 }
 
 function drawSelection(ctx: CanvasRenderingContext2D, editor: BoardEditor): void {
-  const { selected, camera, canEdit } = editor;
-  if (!selected) return;
-  const { x, y, w, h } = boundsOf(selected, editor.lookup);
+  const { selection, selectionBox, marquee, camera, canEdit } = editor;
   ctx.strokeStyle = ACCENT;
   ctx.lineWidth = 2 / camera.zoom;
-  ctx.strokeRect(x, y, w, h);
-  if (!canEdit || selected.type === "connector") return;
+  for (const object of selection) {
+    const { x, y, w, h } = boundsOf(object, editor.lookup);
+    ctx.strokeRect(x, y, w, h);
+  }
+  if (selectionBox && selection.length > 1) {
+    ctx.save();
+    ctx.setLineDash([6 / camera.zoom, 4 / camera.zoom]);
+    ctx.lineWidth = 1 / camera.zoom;
+    ctx.strokeRect(selectionBox.x, selectionBox.y, selectionBox.w, selectionBox.h);
+    ctx.restore();
+  }
+  if (marquee) {
+    ctx.fillStyle = "rgb(66 99 235 / 8%)";
+    ctx.fillRect(marquee.x, marquee.y, marquee.w, marquee.h);
+    ctx.lineWidth = 1 / camera.zoom;
+    ctx.strokeRect(marquee.x, marquee.y, marquee.w, marquee.h);
+  }
+  if (!canEdit || !selectionBox) return;
   const size = 8 / camera.zoom;
   ctx.fillStyle = "#ffffff";
+  ctx.lineWidth = 2 / camera.zoom;
   for (const handle of HANDLES) {
-    const p = handlePosition(selected, handle);
+    const p = handlePosition(selectionBox, handle);
     ctx.fillRect(p.x - size / 2, p.y - size / 2, size, size);
     ctx.strokeRect(p.x - size / 2, p.y - size / 2, size, size);
   }
