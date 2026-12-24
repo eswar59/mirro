@@ -1,0 +1,126 @@
+import { type APIRequestContext, type Browser, type Page, expect, test } from "@playwright/test";
+
+type Role = "owner" | "editor" | "commenter" | "viewer";
+type Session = Record<"board_id" | `${Role}_token`, string>;
+interface Item {
+  id: string;
+  type: string;
+  x: number;
+  y: number;
+  text: string;
+}
+
+async function newSession(request: APIRequestContext): Promise<Session> {
+  const response = await request.post("/api/eval/session");
+  expect(response.ok()).toBe(true);
+  return (await response.json()) as Session;
+}
+
+/** Each person gets a separate browser context, like a separate computer. */
+async function open(browser: Browser, session: Session, role: Role): Promise<Page> {
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(`/board/${session.board_id}?token=${session[`${role}_token`]}`);
+  await expect(page.getByRole("status")).toContainText(`(${role}) · Saved`);
+  return page;
+}
+
+const auth = (session: Session, role: Role = "editor") => ({
+  authorization: `Bearer ${session[`${role}_token`]}`,
+});
+async function list(request: APIRequestContext, session: Session): Promise<Item[]> {
+  const url = `/api/boards/${session.board_id}/objects`;
+  const response = await request.get(url, { headers: auth(session, "viewer") });
+  // If this ever fails, show what the server really sent instead of a JSON parse error.
+  if (!response.ok()) throw new Error(`GET objects: ${response.status()} ${await response.text()}`);
+  return ((await response.json()) as { objects: Item[] }).objects;
+}
+const add = (request: APIRequestContext, session: Session, data: object) =>
+  request.post(`/api/boards/${session.board_id}/objects`, { headers: auth(session), data });
+const expectCount = (page: Page, count: number) =>
+  expect(page.locator("canvas")).toHaveAccessibleName(`Board with ${count} objects`);
+
+async function draw(page: Page, tool: string, from: [number, number], to: [number, number]) {
+  await page.getByRole("button", { name: tool, exact: true }).click();
+  await page.mouse.move(...from);
+  await page.mouse.down();
+  await page.mouse.move(...to, { steps: 5 });
+  await page.mouse.up();
+}
+
+test("two people draw, type, undo and refresh", async ({ browser, request }, info) => {
+  const session = await newSession(request);
+  const [ana, ben] = [await open(browser, session, "owner"), await open(browser, session, "editor")];
+  expect(ana.url()).not.toContain("token");
+
+  await draw(ana, "Sticky", [200, 200], [360, 360]);
+  await ana.keyboard.type("Hello Ben");
+  await ana.keyboard.press("Escape");
+  await draw(ben, "Ellipse", [600, 200], [760, 320]);
+  await draw(ben, "Connector", [280, 280], [680, 260]);
+  await draw(ben, "Frame", [150, 130], [820, 450]);
+  await expectCount(ana, 4);
+  await expectCount(ben, 4);
+
+  const objects = await list(request, session);
+  const byType = (type: string) => objects.find((o) => o.type === type)!;
+  expect(byType("sticky").text).toBe("Hello Ben");
+  expect(byType("connector")).toMatchObject({ from: byType("sticky").id, to: byType("ellipse").id });
+
+  await ben.mouse.move(700, 260);
+  await ana.screenshot({ path: info.outputPath("ana.png") });
+
+  // Ana's undo removes her typing, and never Ben's shapes.
+  await ana.getByRole("button", { name: "Undo" }).click();
+  await expect.poll(async () => (await list(request, session)).find((o) => o.type === "sticky")?.text).toBe("");
+  await expectCount(ben, 4);
+
+  await expect(ana.getByRole("status")).toContainText("Saved");
+  await ana.reload();
+  await expectCount(ana, 4);
+});
+
+test("a viewer sees changes live but cannot edit", async ({ browser, request }) => {
+  const session = await newSession(request);
+  const viewer = await open(browser, session, "viewer");
+  await add(request, session, { type: "rect", x: 300, y: 300, w: 200, h: 100, text: "From REST" });
+  await expectCount(viewer, 1);
+  await expect(viewer.getByRole("button", { name: "Sticky" })).toBeDisabled();
+  await viewer.mouse.move(400, 350);
+  await viewer.mouse.down();
+  await viewer.mouse.move(600, 500);
+  await viewer.mouse.up();
+  await viewer.keyboard.press("Delete");
+  expect((await list(request, session))[0]).toMatchObject({ x: 300, y: 300 });
+});
+
+test("6 browsers and REST edit at once, one of them offline, and nothing is lost", async ({
+  browser,
+  request,
+}) => {
+  const session = await newSession(request);
+  const pages = await Promise.all(
+    Array.from({ length: 6 }, (_, i) => open(browser, session, i % 2 ? "editor" : "owner")),
+  );
+  const offline = pages[5]!;
+  await offline.context().setOffline(true);
+  await expect(offline.getByRole("status")).toContainText("Reconnecting");
+
+  await Promise.all([
+    ...pages.map(async (page, i) => {
+      for (let n = 0; n < 5; n++) {
+        const x = 80 + i * 180;
+        const y = 120 + n * 100;
+        await draw(page, "Rectangle", [x, y], [x + 120, y + 60]);
+      }
+    }),
+    ...Array.from({ length: 30 }, async (_, i) => {
+      const response = await add(request, session, { type: "sticky", x: i * 10, y: 700, text: `r${i}` });
+      expect(response.ok()).toBe(true);
+    }),
+  ]);
+  await expect(offline.getByRole("status")).toContainText("Offline");
+  await offline.context().setOffline(false);
+
+  for (const page of pages) await expectCount(page, 60);
+  expect(await list(request, session)).toHaveLength(60);
+});

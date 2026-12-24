@@ -1,0 +1,290 @@
+"use client";
+
+import { type ObjectType, can } from "@mirro/shared";
+import { BoardClient } from "@mirro/sync-client";
+import { type CSSProperties, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { BoardEditor, type Tool } from "./editor";
+import { type Point, toBoard, toScreen } from "./geometry";
+import { type Cursor, FONT_SIZE, LINE_HEIGHT, PADDING, render } from "./render";
+
+const TOOLS: { tool: Tool; label: string }[] = [
+  { tool: "select", label: "Select" },
+  { tool: "hand", label: "Hand" },
+  { tool: "sticky", label: "Sticky" },
+  { tool: "rect", label: "Rectangle" },
+  { tool: "ellipse", label: "Ellipse" },
+  { tool: "text", label: "Text" },
+  { tool: "connector", label: "Connector" },
+  { tool: "frame", label: "Frame" },
+];
+const CURSOR_COLORS = ["#e03131", "#2f9e44", "#1971c2", "#9c36b5", "#e8590c", "#0c8599"];
+const CURSOR_INTERVAL_MS = 40;
+
+interface Session {
+  client: BoardClient;
+  editor: BoardEditor;
+}
+
+export function Board({ boardId, syncUrl }: { boardId: string; syncUrl: string }) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [missingToken, setMissingToken] = useState(false);
+
+  useEffect(() => {
+    const token = takeToken(boardId);
+    if (!token) {
+      setMissingToken(true);
+      return;
+    }
+    const client = new BoardClient({ url: syncUrl, boardId, token });
+    const editor = new BoardEditor(client.doc);
+    const stop = client.subscribe(() => {
+      const { me, connection } = client.state;
+      editor.setCanEdit(connection !== "denied" && me !== null && can(me.role, "edit"));
+    });
+    client.connect();
+    setSession({ client, editor });
+    return () => {
+      stop();
+      editor.destroy();
+      client.destroy();
+    };
+  }, [boardId, syncUrl]);
+
+  if (missingToken) {
+    return (
+      <main className="message">
+        <h1>You need a link to open this board</h1>
+        <p>Ask the board owner for a link, then open it in this browser.</p>
+      </main>
+    );
+  }
+  return session && <Workspace {...session} />;
+}
+
+/**
+ * Moves ?token=... out of the address bar, so it does not end up in screenshots
+ * or in links people copy. A refresh still works in the same tab.
+ */
+function takeToken(boardId: string): string | null {
+  const key = `mirro-token:${boardId}`;
+  const url = new URL(window.location.href);
+  const token = url.searchParams.get("token");
+  if (!token) return sessionStorage.getItem(key);
+  sessionStorage.setItem(key, token);
+  url.searchParams.delete("token");
+  window.history.replaceState(null, "", url);
+  return token;
+}
+
+function Workspace({ client, editor }: Session) {
+  useSyncExternalStore(editor.subscribe, () => editor.version, () => 0);
+  const state = useSyncExternalStore(client.subscribe, () => client.state, () => client.state);
+  useKeyboard(editor);
+
+  return (
+    <div className="board">
+      <Canvas client={client} editor={editor} />
+      <TextBox key={editor.editingId} editor={editor} />
+      <div className="toolbar" role="toolbar" aria-label="Tools">
+        {TOOLS.map(({ tool, label }) => (
+          <button
+            key={tool}
+            type="button"
+            aria-pressed={editor.tool === tool}
+            disabled={!editor.canEdit && isShape(tool)}
+            onClick={() => editor.setTool(tool)}
+          >
+            {label}
+          </button>
+        ))}
+        <span className="divider" />
+        <button type="button" disabled={!editor.canEdit} onClick={() => editor.undo()}>
+          Undo
+        </button>
+        <button type="button" disabled={!editor.canEdit} onClick={() => editor.redo()}>
+          Redo
+        </button>
+        <button
+          type="button"
+          disabled={!editor.canEdit || !editor.selectedId}
+          onClick={() => editor.deleteSelected()}
+        >
+          Delete
+        </button>
+      </div>
+      <div className="status" role="status">
+        {state.me && `${state.me.name} (${state.me.role}) · `}
+        {statusText(state.connection, state.saved)}
+      </div>
+    </div>
+  );
+}
+
+const isShape = (tool: Tool): tool is ObjectType => tool !== "select" && tool !== "hand";
+
+function statusText(connection: BoardClient["state"]["connection"], saved: boolean): string {
+  switch (connection) {
+    case "online":
+      return saved ? "Saved" : "Saving…";
+    case "denied":
+      return "You do not have access to this board";
+    default:
+      return saved ? "Reconnecting…" : "Offline. Keep this tab open to keep your changes";
+  }
+}
+
+function Canvas({ client, editor }: Session) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const lastCursor = useRef(0);
+
+  useEffect(() => {
+    const canvas = canvasRef.current!;
+    const ctx = canvas.getContext("2d")!;
+    let frame = 0;
+    // However many changes arrive, the board is drawn at most once per frame.
+    const redraw = () => {
+      frame ||= requestAnimationFrame(() => {
+        frame = 0;
+        const { clientWidth, clientHeight } = canvas;
+        const ratio = window.devicePixelRatio || 1;
+        const width = Math.round(clientWidth * ratio);
+        const height = Math.round(clientHeight * ratio);
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        render(ctx, editor, otherCursors(client), clientWidth, clientHeight, ratio);
+      });
+    };
+    // Added by hand because React's wheel listener cannot stop the page from zooming.
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      editor.wheel(positionOf(e, canvas), e.deltaX, e.deltaY, e.ctrlKey || e.metaKey);
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    const resized = new ResizeObserver(redraw);
+    resized.observe(canvas);
+    const stop = editor.subscribe(redraw);
+    client.awareness.on("change", redraw);
+    redraw();
+    return () => {
+      cancelAnimationFrame(frame);
+      canvas.removeEventListener("wheel", onWheel);
+      resized.disconnect();
+      stop();
+      client.awareness.off("change", redraw);
+    };
+  }, [client, editor]);
+
+  const shareCursor = (screen: Point | null) => {
+    const now = performance.now();
+    if (screen && now - lastCursor.current < CURSOR_INTERVAL_MS) return;
+    lastCursor.current = now;
+    client.awareness.setLocalState(
+      screen && { name: client.state.me?.name ?? "Guest", cursor: toBoard(editor.camera, screen) },
+    );
+  };
+
+  return (
+    <canvas
+      ref={canvasRef}
+      role="img"
+      aria-label={`Board with ${editor.ordered.length} objects`}
+      style={{ cursor: isShape(editor.tool) ? "crosshair" : editor.tool === "hand" ? "grab" : "default" }}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        editor.pointerDown(positionOf(e.nativeEvent, e.currentTarget));
+      }}
+      onPointerMove={(e) => {
+        const screen = positionOf(e.nativeEvent, e.currentTarget);
+        editor.pointerMove(screen);
+        shareCursor(screen);
+      }}
+      onPointerUp={() => editor.pointerUp()}
+      onPointerCancel={() => editor.pointerUp()}
+      onPointerLeave={() => shareCursor(null)}
+      onDoubleClick={(e) => editor.doubleClick(positionOf(e.nativeEvent, e.currentTarget))}
+    />
+  );
+}
+
+function positionOf(e: MouseEvent, element: Element): Point {
+  const box = element.getBoundingClientRect();
+  return { x: e.clientX - box.left, y: e.clientY - box.top };
+}
+
+function otherCursors({ awareness, doc }: BoardClient): Cursor[] {
+  const cursors: Cursor[] = [];
+  for (const [id, state] of awareness.getStates()) {
+    const { name, cursor } = state as { name?: unknown; cursor?: Partial<Point> };
+    // This comes from other people's browsers, so check it before use.
+    if (id === doc.clientID || !Number.isFinite(cursor?.x) || !Number.isFinite(cursor?.y)) continue;
+    cursors.push({
+      id,
+      x: cursor!.x!,
+      y: cursor!.y!,
+      name: String(name ?? "Guest").slice(0, 40),
+      color: CURSOR_COLORS[id % CURSOR_COLORS.length]!,
+    });
+  }
+  return cursors;
+}
+
+/** A real text box placed over the object, so typing, paste and IMEs just work. */
+function TextBox({ editor }: { editor: BoardEditor }) {
+  const object = editor.editingId ? editor.lookup(editor.editingId) : undefined;
+  const focus = useCallback((element: HTMLTextAreaElement | null) => {
+    element?.focus();
+    element?.select();
+  }, []);
+  if (!object) return null;
+  const { zoom } = editor.camera;
+  const { x, y } = toScreen(editor.camera, object);
+  const style: CSSProperties = {
+    transform: `translate(${x}px, ${y}px) scale(${zoom})`,
+    width: object.w,
+    height: object.h,
+    padding: PADDING,
+    font: `${FONT_SIZE}px/${LINE_HEIGHT}px system-ui, sans-serif`,
+    textAlign: object.type === "rect" || object.type === "ellipse" ? "center" : "left",
+  };
+  return (
+    <textarea
+      ref={focus}
+      className="textbox"
+      aria-label="Text"
+      style={style}
+      value={object.text}
+      onChange={(e) => editor.setText(object.id, e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") editor.stopEditing();
+      }}
+    />
+  );
+}
+
+function useKeyboard(editor: BoardEditor): void {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const command = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      const undo = command && key === "z" && !e.shiftKey;
+      const redo = command && (key === "y" || (key === "z" && e.shiftKey));
+      if (undo || redo) {
+        // Also while typing: the browser's own undo would not know about the board.
+        e.preventDefault();
+        if (undo) editor.undo();
+        else editor.redo();
+        return;
+      }
+      if (e.target instanceof HTMLTextAreaElement) return;
+      if (key === "delete" || key === "backspace") {
+        e.preventDefault();
+        editor.deleteSelected();
+      } else if (key === "escape") {
+        editor.setTool("select");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editor]);
+}
