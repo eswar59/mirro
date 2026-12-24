@@ -12,6 +12,15 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((value) => value === "true"),
+  // Only the AI worker uses these. Without a key, AI jobs fail with a clear message.
+  GEMINI_API_KEY: z
+    .string()
+    .optional()
+    .transform((value) => value || undefined),
+  GEMINI_MODEL: z
+    .string()
+    .optional()
+    .transform((value) => value || "gemini-3.5-flash-lite"),
 });
 
 export type Env = z.infer<typeof envSchema>;

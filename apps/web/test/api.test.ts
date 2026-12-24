@@ -4,7 +4,7 @@ import { type BoardObject, getObject } from "@mirro/shared";
 import { startSyncServer } from "@mirro/sync/server";
 import { BoardClient } from "@mirro/sync-client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { type Api, createApi } from "../src/server/api";
+import { type Api, MAX_ACTIVE_JOBS, createApi } from "../src/server/api";
 
 const authSecret = "a".repeat(32);
 const internalSecret = "i".repeat(32);
@@ -165,5 +165,42 @@ describe("many users at once", () => {
     } finally {
       client.destroy();
     }
+  });
+});
+
+describe("AI diagram jobs", () => {
+  const startJob = (body: unknown, token: string | null = session.editor_token) =>
+    api.createDiagramJob(request(token, "POST", body), session.board_id);
+  const readJob = (jobId: string, token = session.viewer_token, boardId = session.board_id) =>
+    api.getAiJob(request(token), boardId, jobId);
+
+  it("queues a job for an editor and lets everyone on the board follow it", async () => {
+    const response = await startJob({ prompt: "draw the architecture of a URL shortener" });
+    expect(response.status).toBe(202);
+    const job = (await response.json()) as { job_id: string };
+    expect(job).toEqual({ job_id: expect.any(String), kind: "diagram", status: "queued", error: null, result: null });
+    expect((await readJob(job.job_id)).status).toBe(200);
+  });
+
+  it("does not let viewers or commenters start a job", async () => {
+    for (const token of [session.viewer_token, session.commenter_token]) {
+      expect((await startJob({ prompt: "a shop" }, token)).status).toBe(403);
+    }
+    expect((await startJob({ prompt: "a shop" }, null)).status).toBe(401);
+  });
+
+  it("checks the prompt and limits jobs per board", async () => {
+    expect((await startJob({ prompt: "ab" })).status).toBe(400);
+    expect((await startJob({ prompt: "x".repeat(1001) })).status).toBe(400);
+    expect((await startJob("not json")).status).toBe(400);
+    for (let i = 0; i < MAX_ACTIVE_JOBS; i++) expect((await startJob({ prompt: `job ${i}` })).status).toBe(202);
+    expect((await startJob({ prompt: "one too many" })).status).toBe(429);
+  });
+
+  it("hides jobs of other boards", async () => {
+    const job = (await (await startJob({ prompt: "a shop" })).json()) as { job_id: string };
+    const other = (await (await api.createEvalSession()).json()) as Session;
+    expect((await readJob(job.job_id, other.viewer_token, other.board_id)).status).toBe(404);
+    expect((await readJob("missing")).status).toBe(404);
   });
 });

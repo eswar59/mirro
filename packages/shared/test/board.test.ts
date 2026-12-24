@@ -7,6 +7,7 @@ import {
   deleteObject,
   getObject,
   listObjects,
+  objectsOf,
   updateObject,
 } from "../src";
 
@@ -76,6 +77,15 @@ describe("objects", () => {
     const doc = new Y.Doc();
     expect(updateObject(doc, "nope", { x: 1 })).toBe(false);
     expect(deleteObject(doc, "nope")).toBe(false);
+  });
+
+  it("treats an entry that is not an object map as missing", () => {
+    const doc = new Y.Doc();
+    const id = createObject(doc, { type: "rect" });
+    (objectsOf(doc) as Y.Map<unknown>).set("junk", "not a map");
+    expect(getObject(doc, "junk")).toBeUndefined();
+    expect(updateObject(doc, "junk", { x: 1 })).toBe(false);
+    expect(listObjects(doc).map((o) => o.id)).toEqual([id]);
   });
 });
 

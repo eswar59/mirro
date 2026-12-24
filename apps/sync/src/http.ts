@@ -4,6 +4,8 @@ import { bearerToken } from "@mirro/auth";
 import type { Db } from "@mirro/db";
 import {
   InvalidObjectError,
+  applyAiRun,
+  aiRunInputSchema,
   createObject,
   createObjectSchema,
   getObject,
@@ -54,6 +56,15 @@ async function route(req: IncomingMessage, { db, rooms, internalSecret }: Deps):
 
   if (!sameSecret(bearerToken(req.headers.authorization), internalSecret)) {
     throw new HttpError(401, "Unauthorized");
+  }
+  const run = /^\/internal\/boards\/([\w-]+)\/ai-runs$/.exec(path);
+  if (run && req.method === "POST") {
+    const input = aiRunInputSchema.parse(await readJson(req));
+    return rooms.use(run[1]!, async (room) => {
+      const result = applyAiRun(room.doc, input);
+      await room.save();
+      return { status: result.alreadyApplied ? 200 : 201, body: result };
+    });
   }
   const match = /^\/internal\/boards\/([\w-]+)\/objects(?:\/([^/]+))?$/.exec(path);
   if (!match) throw new HttpError(404, "Not found");

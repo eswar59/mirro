@@ -1,0 +1,191 @@
+import { signToken } from "@mirro/auth";
+import { type Db, createEvalBoard, enqueueJob, getJob, schema } from "@mirro/db";
+import { createTestDb } from "@mirro/db/testing";
+import { type Role, createObject, listAiRuns, listObjects, undoAiRun } from "@mirro/shared";
+import { startSyncServer } from "@mirro/sync/server";
+import { BoardClient } from "@mirro/sync-client";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { type Llm, RetryableError, notConfiguredLlm } from "../src/llm";
+import { type WorkerDeps, processNextJob } from "../src/worker";
+
+const authSecret = "a".repeat(32);
+const internalSecret = "i".repeat(32);
+
+let db: Db;
+let closeDb: () => Promise<void>;
+let server: Awaited<ReturnType<typeof startSyncServer>>;
+let boardId: string;
+let userIds: Record<Role, string>;
+let clients: BoardClient[] = [];
+
+const diagram = (...labels: string[]) =>
+  JSON.stringify({
+    nodes: labels.map((label, i) => ({ id: `n${i}`, label, shape: "rect" })),
+    edges: labels.slice(1).map((_, i) => ({ from: `n${i}`, to: `n${i + 1}` })),
+  });
+
+/** Answers with each reply in turn; an Error is thrown instead. */
+function fakeLlm(...replies: (string | Error)[]): Llm & { calls: number } {
+  const llm = {
+    calls: 0,
+    async generateJson() {
+      const reply = replies[Math.min(llm.calls++, replies.length - 1)]!;
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+  };
+  return llm;
+}
+
+const deps = (llm: Llm, overrides: Partial<WorkerDeps> = {}): WorkerDeps => ({
+  db,
+  llm,
+  syncHttpUrl: `http://localhost:${server.port}`,
+  internalSecret,
+  retryDelayMs: 0,
+  llmRetryDelayMs: 0,
+  ...overrides,
+});
+const enqueue = (role: Role = "editor") =>
+  enqueueJob(db, { boardId, userId: userIds[role], kind: "diagram", prompt: "a URL shortener" });
+const board = () =>
+  server.rooms.use(boardId, async ({ doc }) => ({ objects: listObjects(doc), runs: listAiRuns(doc) }));
+const until = (check: () => unknown) =>
+  vi.waitFor(async () => expect(await check()).toBeTruthy(), { timeout: 4000, interval: 10 });
+
+beforeAll(async () => {
+  ({ db, close: closeDb } = await createTestDb());
+});
+afterAll(() => closeDb());
+beforeEach(async () => {
+  ({ boardId, userIds } = await createEvalBoard(db));
+  server = await startSyncServer({ db, authSecret, internalSecret, port: 0 });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(async () => {
+  for (const client of clients) client.destroy();
+  clients = [];
+  await server.close();
+  vi.restoreAllMocks();
+});
+
+describe("AI worker", () => {
+  it("turns a prompt into a framed diagram on the board", async () => {
+    const job = await enqueue();
+    await processNextJob(deps(fakeLlm(diagram("User", "API", "Database"))));
+
+    const done = await getJob(db, job.id);
+    expect(done).toMatchObject({ status: "done", attempts: 1, error: null });
+    const { objects, runs } = await board();
+    expect(objects).toHaveLength(1 + 3 + 2);
+    expect(done!.result!.objectIds.sort()).toEqual(objects.map((o) => o.id).sort());
+    expect(objects.filter((o) => o.type === "rect").map((o) => o.text)).toEqual(["User", "API", "Database"]);
+    expect(runs).toEqual([expect.objectContaining({ id: job.id, by: "Editor", undone: false })]);
+  });
+
+  it("asks again after bad JSON and uses the first good answer", async () => {
+    const llm = fakeLlm("not json", '{"nodes": []}', diagram("A", "B"));
+    const job = await enqueue();
+    await processNextJob(deps(llm));
+    expect(llm.calls).toBe(3);
+    expect((await getJob(db, job.id))?.status).toBe("done");
+  });
+
+  it("fails cleanly after three bad answers and leaves the board untouched", async () => {
+    const llm = fakeLlm("Sure! Here is a diagram.");
+    const job = await enqueue();
+    await processNextJob(deps(llm));
+    expect(llm.calls).toBe(3);
+    expect(await getJob(db, job.id)).toMatchObject({
+      status: "failed",
+      error: "The AI did not return a usable diagram. Try rewording your request.",
+    });
+    expect(await board()).toEqual({ objects: [], runs: [] });
+  });
+
+  it("makes one diagram when a job is run again after a crash", async () => {
+    const job = await enqueue();
+    await processNextJob(deps(fakeLlm(diagram("A", "B"))));
+    const first = await board();
+    // As if the worker had died after applying, before it could write "done".
+    await db
+      .update(schema.aiJobs)
+      .set({ status: "applying", claimedAt: sql`now() - interval '1 hour'` })
+      .where(eq(schema.aiJobs.id, job.id));
+
+    await processNextJob(deps(fakeLlm(diagram("X", "Y", "Z", "W")), { staleAfterMs: 1000 }));
+    const second = await board();
+    expect(second.objects.map((o) => o.id).sort()).toEqual(first.objects.map((o) => o.id).sort());
+    expect(second.runs).toHaveLength(1);
+    const frame = first.objects.find((o) => o.type === "frame")!;
+    expect(await getJob(db, job.id)).toMatchObject({
+      status: "done",
+      attempts: 2,
+      result: { bounds: { x: frame.x, y: frame.y, w: frame.w, h: frame.h } },
+    });
+  });
+
+  it("refuses jobs from people who cannot edit, without calling the LLM", async () => {
+    for (const role of ["viewer", "commenter"] as const) {
+      const llm = fakeLlm(diagram("A"));
+      const job = await enqueue(role);
+      await processNextJob(deps(llm));
+      expect(llm.calls).toBe(0);
+      expect(await getJob(db, job.id)).toMatchObject({
+        status: "failed",
+        error: "You can no longer edit this board.",
+      });
+    }
+  });
+
+  it("fails at once with a clear message when no API key is set", async () => {
+    const job = await enqueue();
+    await processNextJob(deps(notConfiguredLlm()));
+    expect(await getJob(db, job.id)).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      error: "AI is not set up on this server (GEMINI_API_KEY is missing).",
+    });
+  });
+
+  it("puts the job back when the LLM or the sync server is down, then gives up", async () => {
+    const job = await enqueue();
+    const down = fakeLlm(new RetryableError("503"));
+    await processNextJob(deps(down));
+    expect(down.calls).toBe(3);
+    expect(await getJob(db, job.id)).toMatchObject({ status: "queued", attempts: 1 });
+
+    const offline = deps(fakeLlm(diagram("A")), { syncHttpUrl: "http://localhost:1" });
+    await processNextJob(offline);
+    expect(await getJob(db, job.id)).toMatchObject({ status: "queued", attempts: 2 });
+    await processNextJob(offline);
+    expect(await getJob(db, job.id)).toMatchObject({ status: "failed", attempts: 3 });
+    expect((await board()).objects).toEqual([]);
+  });
+
+  it("shows the diagram live to two people, and one undo removes only it, for both", async () => {
+    const open = async () => {
+      const token = await signToken(userIds.editor, authSecret);
+      const client = new BoardClient({ url: `ws://localhost:${server.port}`, boardId, token });
+      clients.push(client);
+      client.connect();
+      await until(() => client.state.connection === "online");
+      return client;
+    };
+    const [ana, ben] = [await open(), await open()];
+    const note = createObject(ana.doc, { type: "sticky", text: "mine" });
+
+    const job = await enqueue();
+    await processNextJob(deps(fakeLlm(diagram("A", "B", "C"))));
+    for (const client of [ana, ben]) await until(() => listObjects(client.doc).length === 1 + 6);
+
+    expect(undoAiRun(ben.doc, job.id)).toBe(true);
+    for (const client of [ana, ben]) {
+      await until(() => listObjects(client.doc).length === 1);
+      expect(listObjects(client.doc)[0]?.id).toBe(note);
+      expect(listAiRuns(client.doc)[0]?.undone).toBe(true);
+    }
+  });
+});

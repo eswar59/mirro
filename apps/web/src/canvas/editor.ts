@@ -1,20 +1,25 @@
 import {
+  type AiRun,
   type BoardObject,
   type CreateObjectInput,
   type ObjectType,
   type UpdateObjectInput,
+  aiRunsOf,
   compareLayers,
   createObject,
   deleteObject,
   getObject,
+  listAiRuns,
   listObjects,
   objectsOf,
+  undoAiRun,
   updateObject,
 } from "@mirro/shared";
 import * as Y from "yjs";
 import {
   type Camera,
   type Handle,
+  MIN_ZOOM,
   type Point,
   type Rect,
   handleAt,
@@ -35,6 +40,9 @@ type Gesture =
 
 const HIT_PIXELS = 8;
 const CLICK_PIXELS = 4;
+const SHOW_MARGIN = 80;
+/** Undoing an AI run is not in anyone's Ctrl+Z history: it is its own action. */
+const AI_UNDO = "ai-undo";
 
 /** Size and colour of an object made with a single click. */
 export const DEFAULTS: Record<ObjectType, { w: number; h: number; color: string }> = {
@@ -58,6 +66,8 @@ export class BoardEditor {
   canEdit = false;
   /** Goes up on every change, so the UI knows when to redraw. */
   version = 0;
+  /** What the AI has done on this board, newest first. */
+  aiRuns: AiRun[] = [];
 
   private readonly objects = new Map<string, BoardObject>();
   private sorted: BoardObject[] | null = null;
@@ -70,6 +80,8 @@ export class BoardEditor {
   constructor(readonly doc: Y.Doc) {
     for (const object of listObjects(doc)) this.objects.set(object.id, object);
     objectsOf(doc).observeDeep(this.onObjectsChanged);
+    this.aiRuns = listAiRuns(doc);
+    aiRunsOf(doc).observeDeep(this.onRunsChanged);
     this.undoManager = new Y.UndoManager(objectsOf(doc), {
       trackedOrigins: new Set([this.origin]),
       // Steps are split by hand (see startStep), so a slow drag is still one step.
@@ -79,6 +91,7 @@ export class BoardEditor {
 
   destroy(): void {
     objectsOf(this.doc).unobserveDeep(this.onObjectsChanged);
+    aiRunsOf(this.doc).unobserveDeep(this.onRunsChanged);
     this.undoManager.destroy();
     this.listeners.clear();
   }
@@ -266,6 +279,25 @@ export class BoardEditor {
     if (type === "sticky" || type === "text") this.startEditing(id);
   }
 
+  /** Removes everything one AI run made, for everyone. Any editor can do it. */
+  undoAiRun(runId: string): boolean {
+    return this.canEdit && undoAiRun(this.doc, runId, AI_UNDO);
+  }
+
+  /** Moves and zooms the camera so the area fills a view of this size (never zooming in past 100%). */
+  showArea(area: Rect, width: number, height: number): void {
+    const zoom = Math.max(
+      MIN_ZOOM,
+      Math.min(1, width / (area.w + 2 * SHOW_MARGIN), height / (area.h + 2 * SHOW_MARGIN)),
+    );
+    this.camera = {
+      x: area.x + area.w / 2 - width / 2 / zoom,
+      y: area.y + area.h / 2 - height / 2 / zoom,
+      zoom,
+    };
+    this.changed();
+  }
+
   private hit(p: Point): BoardObject | undefined {
     return hitTest(this.ordered, p, HIT_PIXELS / this.camera.zoom, this.lookup);
   }
@@ -299,6 +331,11 @@ export class BoardEditor {
     this.sorted = null;
     if (this.selectedId && !this.objects.has(this.selectedId)) this.selectedId = null;
     if (this.editingId && !this.objects.has(this.editingId)) this.editingId = null;
+    this.changed();
+  };
+
+  private onRunsChanged = (): void => {
+    this.aiRuns = listAiRuns(this.doc);
     this.changed();
   };
 

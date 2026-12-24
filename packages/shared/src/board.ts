@@ -27,15 +27,20 @@ export function readObject(id: string, map: ObjectMap): BoardObject {
   return { id, ...rest, text: String(text ?? "") } as BoardObject;
 }
 
-export function getObject(doc: Y.Doc, id: string): BoardObject | undefined {
+/** A hand-made client could store something other than a Y.Map. Treat it as missing. */
+function objectMap(doc: Y.Doc, id: string): ObjectMap | undefined {
   const map = objectsOf(doc).get(id);
+  return map instanceof Y.Map ? map : undefined;
+}
+
+export function getObject(doc: Y.Doc, id: string): BoardObject | undefined {
+  const map = objectMap(doc, id);
   return map && readObject(id, map);
 }
 
 export function listObjects(doc: Y.Doc): BoardObject[] {
   const objects: BoardObject[] = [];
   for (const [id, map] of objectsOf(doc).entries()) {
-    // A hand-made client could store something else here. Skip it, do not crash.
     if (map instanceof Y.Map) objects.push(readObject(id, map));
   }
   return objects;
@@ -68,7 +73,7 @@ export function updateObject(
   origin?: unknown,
 ): boolean {
   const { text, ...rest } = updateObjectSchema.parse(input);
-  const map = objectsOf(doc).get(id);
+  const map = objectMap(doc, id);
   if (!map) return false;
   if (map.get("type") !== "connector" && ((rest.w ?? 0) < 0 || (rest.h ?? 0) < 0)) {
     throw new InvalidObjectError(NEGATIVE_SIZE);

@@ -1,10 +1,18 @@
 "use client";
 
-import { type ObjectType, can } from "@mirro/shared";
+import { type JobStatus, type ObjectType, can } from "@mirro/shared";
 import { BoardClient } from "@mirro/sync-client";
-import { type CSSProperties, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type CSSProperties,
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { BoardEditor, type Tool } from "./editor";
-import { type Point, toBoard, toScreen } from "./geometry";
+import { type Point, type Rect, toBoard, toScreen } from "./geometry";
 import { type Cursor, FONT_SIZE, LINE_HEIGHT, PADDING, render } from "./render";
 
 const TOOLS: { tool: Tool; label: string }[] = [
@@ -19,8 +27,19 @@ const TOOLS: { tool: Tool; label: string }[] = [
 ];
 const CURSOR_COLORS = ["#e03131", "#2f9e44", "#1971c2", "#9c36b5", "#e8590c", "#0c8599"];
 const CURSOR_INTERVAL_MS = 40;
+const POLL_MS = 1000;
+const TITLE_ROOM = 60;
+const JOB_LABELS: Record<JobStatus, string> = {
+  queued: "Waiting for the AI…",
+  generating: "The AI is drawing…",
+  applying: "Placing the diagram…",
+  done: "Done. The diagram is on the board.",
+  failed: "Failed",
+};
 
 interface Session {
+  boardId: string;
+  token: string;
   client: BoardClient;
   editor: BoardEditor;
 }
@@ -42,7 +61,7 @@ export function Board({ boardId, syncUrl }: { boardId: string; syncUrl: string }
       editor.setCanEdit(connection !== "denied" && me !== null && can(me.role, "edit"));
     });
     client.connect();
-    setSession({ client, editor });
+    setSession({ boardId, token, client, editor });
     return () => {
       stop();
       editor.destroy();
@@ -76,7 +95,8 @@ function takeToken(boardId: string): string | null {
   return token;
 }
 
-function Workspace({ client, editor }: Session) {
+function Workspace({ boardId, token, client, editor }: Session) {
+  const [aiOpen, setAiOpen] = useState(false);
   useSyncExternalStore(editor.subscribe, () => editor.version, () => 0);
   const state = useSyncExternalStore(client.subscribe, () => client.state, () => client.state);
   useKeyboard(editor);
@@ -111,7 +131,14 @@ function Workspace({ client, editor }: Session) {
         >
           Delete
         </button>
+        <span className="divider" />
+        <button type="button" aria-pressed={aiOpen} onClick={() => setAiOpen(!aiOpen)}>
+          AI
+        </button>
       </div>
+      {aiOpen && (
+        <AiPanel boardId={boardId} token={token} editor={editor} onClose={() => setAiOpen(false)} />
+      )}
       <div className="status" role="status">
         {state.me && `${state.me.name} (${state.me.role}) · `}
         {statusText(state.connection, state.saved)}
@@ -133,7 +160,7 @@ function statusText(connection: BoardClient["state"]["connection"], saved: boole
   }
 }
 
-function Canvas({ client, editor }: Session) {
+function Canvas({ client, editor }: Pick<Session, "client" | "editor">) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const lastCursor = useRef(0);
 
@@ -265,6 +292,8 @@ function TextBox({ editor }: { editor: BoardEditor }) {
 function useKeyboard(editor: BoardEditor): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Typing a prompt is not editing the board.
+      if (e.target instanceof Element && e.target.closest(".ai-panel")) return;
       const command = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
       const undo = command && key === "z" && !e.shiftKey;
@@ -287,4 +316,122 @@ function useKeyboard(editor: BoardEditor): void {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editor]);
+}
+
+interface Job {
+  job_id: string;
+  status: JobStatus;
+  error: string | null;
+  result: { bounds: Rect } | null;
+}
+
+/** Asks the AI for a diagram, follows the job, and lists what the AI has done here. */
+function AiPanel({
+  boardId,
+  token,
+  editor,
+  onClose,
+}: {
+  boardId: string;
+  token: string;
+  editor: BoardEditor;
+  onClose: () => void;
+}) {
+  const [prompt, setPrompt] = useState("");
+  const [job, setJob] = useState<Job | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const running = job !== null && job.status !== "done" && job.status !== "failed";
+
+  async function generate(e: FormEvent) {
+    e.preventDefault();
+    setProblem(null);
+    const response = await fetch(`/api/boards/${boardId}/ai/diagram`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ prompt }),
+    }).catch(() => null);
+    const body = (await response?.json().catch(() => null)) as (Job & { error?: string }) | null;
+    if (!response?.ok || !body) {
+      setJob(null);
+      setProblem(body?.error ?? "Could not reach the server. Try again.");
+      return;
+    }
+    setJob(body);
+  }
+
+  useEffect(() => {
+    if (!job || job.status === "done" || job.status === "failed") return;
+    let stopped = false;
+    const timer = setTimeout(async () => {
+      const response = await fetch(`/api/boards/${boardId}/ai/jobs/${job.job_id}`, {
+        headers: { authorization: `Bearer ${token}` },
+        cache: "no-store",
+      }).catch(() => null);
+      // On a network error, a copy of the same job makes this effect ask again.
+      const next = response?.ok ? ((await response.json()) as Job) : { ...job };
+      if (stopped) return;
+      setJob(next);
+      if (next.status === "done" && next.result) {
+        // Extra room above for the frame's title and the toolbar.
+        const { x, y, w, h } = next.result.bounds;
+        editor.showArea({ x, y: y - TITLE_ROOM, w, h: h + TITLE_ROOM }, window.innerWidth, window.innerHeight);
+      }
+    }, POLL_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [job, boardId, token, editor]);
+
+  const status = problem ?? (job && (job.status === "failed" ? `Failed: ${job.error}` : JOB_LABELS[job.status]));
+  return (
+    <aside className="ai-panel" aria-label="AI">
+      <div className="ai-header">
+        <h2>AI diagram</h2>
+        <button type="button" aria-label="Close the AI panel" onClick={onClose}>
+          ×
+        </button>
+      </div>
+      {editor.canEdit && (
+        <form onSubmit={generate}>
+          <textarea
+            aria-label="Describe a diagram"
+            placeholder="For example: the architecture of a URL shortener"
+            maxLength={1000}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+          />
+          <button type="submit" className="primary" disabled={running || prompt.trim().length < 3}>
+            Generate
+          </button>
+        </form>
+      )}
+      {status && (
+        <p className="ai-status" aria-live="polite">
+          {status}
+        </p>
+      )}
+      <h3>AI edits</h3>
+      {editor.aiRuns.length === 0 ? (
+        <p className="muted">Nothing yet.</p>
+      ) : (
+        <ul>
+          {editor.aiRuns.map((run) => (
+            <li key={run.id}>
+              <span className="ai-prompt">{run.prompt}</span>
+              <small>
+                {run.by}
+                {run.undone && " · undone"}
+              </small>
+              {!run.undone && (
+                <button type="button" disabled={!editor.canEdit} onClick={() => editor.undoAiRun(run.id)}>
+                  Undo AI edit
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </aside>
+  );
 }

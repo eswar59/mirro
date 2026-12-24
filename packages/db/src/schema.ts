@@ -1,8 +1,10 @@
-import { ROLES } from "@mirro/shared";
+import { JOB_STATUSES, type JobKind, ROLES } from "@mirro/shared";
 import {
   bigserial,
   customType,
   index,
+  integer,
+  jsonb,
   pgEnum,
   pgTable,
   primaryKey,
@@ -101,3 +103,39 @@ export const boardSnapshots = pgTable("board_snapshots", {
   data: bytes("data").notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const jobStatusEnum = pgEnum("job_status", JOB_STATUSES);
+
+export interface JobResult {
+  objectIds: string[];
+  bounds: { x: number; y: number; w: number; h: number };
+}
+
+/** The AI job queue. Workers claim rows with FOR UPDATE SKIP LOCKED. */
+export const aiJobs = pgTable(
+  "ai_jobs",
+  {
+    id: id(),
+    boardId: text("board_id")
+      .notNull()
+      .references(() => boards.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").$type<JobKind>().notNull(),
+    prompt: text("prompt").notNull(),
+    status: jobStatusEnum("status").notNull().default("queued"),
+    /** How many times a worker has claimed it. */
+    attempts: integer("attempts").notNull().default(0),
+    /** Not claimed again before this time (a retry waits a little). */
+    runAfter: timestamp("run_after", { withTimezone: true }).notNull().defaultNow(),
+    /** Changes on every claim, so a worker that lost its claim cannot write. */
+    claimToken: text("claim_token"),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    error: text("error"),
+    result: jsonb("result").$type<JobResult>(),
+    createdAt: createdAt(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index().on(t.status, t.runAfter), index().on(t.boardId)],
+);

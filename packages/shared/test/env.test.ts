@@ -32,4 +32,11 @@ describe("parseEnv", () => {
     expect(parseEnv({ ...valid, ENABLE_EVAL_HOOKS: "yes" }).ENABLE_EVAL_HOOKS).toBe(false);
     expect(parseEnv({ ...valid, ENABLE_EVAL_HOOKS: "true" }).ENABLE_EVAL_HOOKS).toBe(true);
   });
+
+  it("treats an empty Gemini key as missing and fills the model", () => {
+    expect(parseEnv({ ...valid, GEMINI_API_KEY: "", GEMINI_MODEL: "" })).toMatchObject({
+      GEMINI_API_KEY: undefined,
+      GEMINI_MODEL: "gemini-3.5-flash-lite",
+    });
+  });
 });

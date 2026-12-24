@@ -13,9 +13,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit && tsc --noEmit -p apps/web",
-    "dev": "concurrently -k -n sync,web npm:dev:sync npm:dev:web",
+    "dev": "concurrently -k -n sync,web,worker npm:dev:sync npm:dev:web npm:dev:worker",
     "dev:sync": "npm run dev -w @mirro/sync",
     "dev:web": "npm run dev -w @mirro/web",
+    "dev:worker": "npm run dev -w @mirro/worker",
     "build": "npm run build -w @mirro/web",
     "e2e": "playwright test",
     "db:migrate": "npm run migrate -w @mirro/db"

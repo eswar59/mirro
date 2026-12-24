@@ -1,6 +1,6 @@
-import { AccessError, bearerToken, requireAccess, signToken } from "@mirro/auth";
-import { type Db, createEvalBoard } from "@mirro/db";
-import type { Permission } from "@mirro/shared";
+import { type Access, AccessError, bearerToken, requireAccess, signToken } from "@mirro/auth";
+import { type AiJob, type Db, countActiveJobs, createEvalBoard, enqueueJob, getJob } from "@mirro/db";
+import { type Permission, diagramRequestSchema } from "@mirro/shared";
 
 export interface ApiDeps {
   db: Db;
@@ -11,9 +11,26 @@ export interface ApiDeps {
 }
 
 const SYNC_TIMEOUT_MS = 15_000;
+/** Jobs waiting or running on one board. More are refused, so nobody can run up the AI bill. */
+export const MAX_ACTIVE_JOBS = 3;
 
 /** The REST API as plain functions, so tests can call it without starting Next.js. */
 export function createApi(deps: ApiDeps) {
+  /** The role check shared by every board endpoint. A Response means "refused". */
+  async function authorize(
+    request: Request,
+    boardId: string,
+    permission: Permission,
+  ): Promise<Access | Response> {
+    const token = bearerToken(request.headers.get("authorization"));
+    try {
+      return await requireAccess(deps.db, deps.authSecret, token, boardId, permission);
+    } catch (error) {
+      if (error instanceof AccessError) return problem(error.status, error.message);
+      throw error;
+    }
+  }
+
   /** Checks the role, then passes the call to the sync server, which owns the live board. */
   async function forward(
     request: Request,
@@ -21,13 +38,8 @@ export function createApi(deps: ApiDeps) {
     permission: Permission,
     path: string,
   ): Promise<Response> {
-    const token = bearerToken(request.headers.get("authorization"));
-    try {
-      await requireAccess(deps.db, deps.authSecret, token, boardId, permission);
-    } catch (error) {
-      if (error instanceof AccessError) return problem(error.status, error.message);
-      throw error;
-    }
+    const access = await authorize(request, boardId, permission);
+    if (access instanceof Response) return access;
 
     const body = request.method === "GET" ? undefined : await request.text();
     const url = `${deps.syncHttpUrl}/internal/boards/${encodeURIComponent(boardId)}${path}`;
@@ -78,10 +90,48 @@ export function createApi(deps: ApiDeps) {
 
     updateObject: (request: Request, boardId: string, objectId: string) =>
       forward(request, boardId, "edit", `/objects/${encodeURIComponent(objectId)}`),
+
+    /** Queues the job and answers at once. The worker does the slow part. */
+    async createDiagramJob(request: Request, boardId: string): Promise<Response> {
+      const access = await authorize(request, boardId, "edit");
+      if (access instanceof Response) return access;
+      const input = diagramRequestSchema.safeParse(await request.json().catch(() => null));
+      if (!input.success) return problem(400, "Send { prompt } with 3 to 1000 characters");
+      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
+        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
+      }
+      const job = await enqueueJob(deps.db, {
+        boardId,
+        userId: access.userId,
+        kind: "diagram",
+        prompt: input.data.prompt,
+      });
+      return Response.json(publicJob(job), { status: 202 });
+    },
+
+    async getAiJob(request: Request, boardId: string, jobId: string): Promise<Response> {
+      const access = await authorize(request, boardId, "read");
+      if (access instanceof Response) return access;
+      const job = await getJob(deps.db, jobId);
+      // A job from another board is "not found", so ids cannot be probed.
+      if (!job || job.boardId !== boardId) return problem(404, "Job not found");
+      return Response.json(publicJob(job), { headers: { "cache-control": "no-store" } });
+    },
   };
 }
 
 export type Api = ReturnType<typeof createApi>;
+
+/** Only what the browser needs; never the claim token or the user id. */
+function publicJob(job: AiJob) {
+  return {
+    job_id: job.id,
+    kind: job.kind,
+    status: job.status,
+    error: job.error,
+    result: job.result,
+  };
+}
 
 function problem(status: number, error: string): Response {
   return Response.json({ error }, { status });
