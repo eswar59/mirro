@@ -6,8 +6,10 @@ import {
   removeAwarenessStates,
 } from "y-protocols/awareness";
 import * as Y from "yjs";
+import type { LocalStore } from "./local";
 import { CloseCode, Message, decodeMessage, encodeMessage } from "./protocol";
 
+export * from "./local";
 export * from "./protocol";
 
 export interface Identity {
@@ -21,6 +23,13 @@ export interface SyncState {
   connection: "connecting" | "online" | "offline" | "denied";
   /** True when every local edit is in the server's database. */
   saved: boolean;
+  /** True when edits are also kept on this device, so closing the tab does not lose them. */
+  onDevice: boolean;
+  /**
+   * Edits made here were thrown away because this person can no longer edit the
+   * board. The local copy is already cleared: open the board again to see the saved version.
+   */
+  refused: boolean;
   me: Identity | null;
 }
 
@@ -30,9 +39,15 @@ interface Options {
   boardId: string;
   token: string;
   doc?: Y.Doc;
+  /** Where to keep a copy of the board on this device. */
+  store?: LocalStore;
 }
 
 const MAX_RETRY_MS = 10_000;
+/** After this many stored updates, they are merged into one. */
+const COMPACT_AFTER = 300;
+/** Origin of updates read from the copy on this device. */
+const FROM_DEVICE = Symbol("from this device");
 
 // Only an explicit "false" counts, because Node.js has no such setting.
 const hasNetwork = () => globalThis.navigator?.onLine !== false;
@@ -41,7 +56,9 @@ const hasNetwork = () => globalThis.navigator?.onLine !== false;
 export class BoardClient {
   readonly doc: Y.Doc;
   readonly awareness: Awareness;
-  state: SyncState = { connection: "offline", saved: true, me: null };
+  state: SyncState = { connection: "offline", saved: true, onDevice: false, refused: false, me: null };
+  /** Resolves once the copy on this device is in the doc. connect() waits for it. */
+  readonly ready: Promise<void>;
 
   private socket: WebSocket | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -49,10 +66,17 @@ export class BoardClient {
   private stopped = true;
   private sent = 0;
   private readonly listeners = new Set<() => void>();
+  private store: LocalStore | undefined;
+  private loaded = false;
+  private writes: Promise<void> = Promise.resolve();
+  private queued: Uint8Array[] = [];
+  private stored = 0;
 
   constructor(private readonly options: Options) {
     this.doc = options.doc ?? new Y.Doc();
     this.awareness = new Awareness(this.doc);
+    this.store = options.store;
+    this.ready = this.loadLocal();
     this.doc.on("update", this.onDocUpdate);
     this.awareness.on("update", this.onAwarenessUpdate);
     if (typeof window !== "undefined") {
@@ -68,6 +92,12 @@ export class BoardClient {
 
   connect(): void {
     this.stopped = false;
+    if (!this.loaded) {
+      void this.ready.then(() => {
+        if (!this.stopped) this.connect();
+      });
+      return;
+    }
     if (this.socket) return;
     clearTimeout(this.retryTimer);
     if (!hasNetwork()) return; // onNetworkBack connects again
@@ -103,8 +133,14 @@ export class BoardClient {
     socket.close();
   }
 
+  /** Resolves when everything so far is written to this device. */
+  flushed(): Promise<void> {
+    return this.writes;
+  }
+
   destroy(): void {
     this.disconnect();
+    this.store = undefined;
     if (typeof window !== "undefined") {
       window.removeEventListener("offline", this.onNetworkLost);
       window.removeEventListener("online", this.onNetworkBack);
@@ -118,17 +154,21 @@ export class BoardClient {
   private receive(data: Uint8Array): void {
     const message = decodeMessage(data);
     switch (message.type) {
-      case Message.Ready:
+      case Message.Ready: {
         this.failures = 0;
-        this.setState({ connection: "online", me: JSON.parse(message.text()) as Identity });
+        const me = JSON.parse(message.text()) as Identity;
+        this.setState({ connection: "online", me });
+        // Edits from before, maybe made offline, that the server will now refuse.
+        if (!can(me.role, "edit") && !this.state.saved) return this.refuse();
         this.send(Message.StateVector, Y.encodeStateVector(this.doc));
         if (this.awareness.getLocalState()) {
           this.send(Message.Awareness, encodeAwarenessUpdate(this.awareness, [this.doc.clientID]));
         }
         break;
+      }
       case Message.StateVector:
         // Sends everything the server lacks, including edits made offline.
-        this.sendUpdate(Y.encodeStateAsUpdate(this.doc, message.bytes()));
+        if (this.canEdit()) this.sendUpdate(Y.encodeStateAsUpdate(this.doc, message.bytes()));
         break;
       case Message.Update:
         Y.applyUpdate(this.doc, message.bytes(), this);
@@ -139,7 +179,76 @@ export class BoardClient {
       case Message.Saved:
         this.setState({ saved: message.number() === this.sent });
         break;
+      case Message.Refused:
+        this.refuse();
+        break;
     }
+  }
+
+  /** Reads the copy on this device into the doc, before the first connect. */
+  private async loadLocal(): Promise<void> {
+    try {
+      if (!this.store) return;
+      const copy = await this.store.load();
+      if (copy.updates.length > 0) Y.applyUpdate(this.doc, Y.mergeUpdates(copy.updates), FROM_DEVICE);
+      this.stored = copy.updates.length;
+      this.setState({ saved: copy.saved, onDevice: true });
+      if (this.stored > COMPACT_AFTER) this.compact();
+    } catch (error) {
+      this.storeFailed(error);
+    } finally {
+      this.loaded = true;
+    }
+  }
+
+  /**
+   * The server will not take these edits. They cannot be taken out of this doc
+   * (a CRDT only adds), so the copy on this device is deleted and the person is
+   * told. Opening the board again shows the saved version.
+   */
+  private refuse(): void {
+    if (this.state.refused) return;
+    const store = this.store;
+    this.store = undefined;
+    const cleared = store ? this.queue(() => store.clear()) : Promise.resolve();
+    void cleared.then(() => this.setState({ refused: true, saved: true }));
+  }
+
+  private canEdit(): boolean {
+    const { me } = this.state;
+    return me !== null && can(me.role, "edit");
+  }
+
+  private queue(write: () => Promise<void>): Promise<void> {
+    this.writes = this.writes.then(write).catch((error: unknown) => this.storeFailed(error));
+    return this.writes;
+  }
+
+  /** Many updates a second while typing: they are merged and written together. */
+  private keep(update: Uint8Array): void {
+    const store = this.store;
+    if (!store) return;
+    this.queued.push(update);
+    if (this.queued.length > 1) return;
+    void this.queue(async () => {
+      const batch = this.queued.splice(0);
+      await store.append(batch.length === 1 ? batch[0]! : Y.mergeUpdates(batch));
+      if (++this.stored > COMPACT_AFTER) this.compact();
+    });
+  }
+
+  private compact(): void {
+    const store = this.store;
+    if (!store) return;
+    this.stored = 1;
+    // Updates queued after this are already inside it. Writing them again is harmless: Yjs ignores repeats.
+    void this.queue(() => store.replace(Y.encodeStateAsUpdate(this.doc)));
+  }
+
+  private storeFailed(error: unknown): void {
+    console.warn("Could not keep the board on this device:", (error as Error)?.message ?? error);
+    this.store = undefined;
+    this.setState({ onDevice: false });
   }
 
   private onClosed(code: number): void {
@@ -148,7 +257,11 @@ export class BoardClient {
     removeAwarenessStates(this.awareness, others, this);
     if (Object.values<number>(CloseCode).includes(code)) {
       this.stopped = true;
-      this.setState({ connection: "denied" });
+      // No access any more: nothing kept here can be sent, and it should not stay on this device.
+      const store = this.store;
+      this.store = undefined;
+      if (store) void this.queue(() => store.clear());
+      this.setState({ connection: "denied", onDevice: false });
       return;
     }
     this.setState({ connection: "offline" });
@@ -172,8 +285,11 @@ export class BoardClient {
   };
 
   private onDocUpdate = (update: Uint8Array, origin: unknown): void => {
+    if (origin === FROM_DEVICE) return;
+    this.keep(update);
     if (origin === this) return;
     this.setState({ saved: false });
+    if (this.state.connection === "online" && this.state.me && !this.canEdit()) return this.refuse();
     this.sendUpdate(update);
   };
 
@@ -189,8 +305,7 @@ export class BoardClient {
   };
 
   private sendUpdate(update: Uint8Array): void {
-    const { me, connection } = this.state;
-    if (connection !== "online" || !me || !can(me.role, "edit")) return;
+    if (this.state.connection !== "online" || !this.canEdit()) return;
     this.sent++;
     this.send(Message.Update, update);
   }
@@ -201,6 +316,11 @@ export class BoardClient {
   }
 
   private setState(change: Partial<SyncState>): void {
+    const store = this.store;
+    if (store && this.loaded && change.saved !== undefined && change.saved !== this.state.saved) {
+      const saved = change.saved;
+      void this.queue(() => store.setSaved(saved));
+    }
     this.state = { ...this.state, ...change };
     for (const listener of this.listeners) listener();
   }

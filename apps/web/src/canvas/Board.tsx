@@ -1,7 +1,7 @@
 "use client";
 
 import { type JobStatus, type ObjectType, can } from "@mirro/shared";
-import { BoardClient } from "@mirro/sync-client";
+import { BoardClient, type SyncState, indexedDbStore } from "@mirro/sync-client";
 import {
   type CSSProperties,
   type FormEvent,
@@ -57,6 +57,9 @@ export function Board({
 }) {
   const [session, setSession] = useState<Session | null>(null);
   const [missingToken, setMissingToken] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  // Bumped to throw the session away and open the board again from the server.
+  const [generation, setGeneration] = useState(0);
 
   useEffect(() => {
     const token = takeToken(boardId) ?? sessionToken;
@@ -64,11 +67,18 @@ export function Board({
       setMissingToken(true);
       return;
     }
-    const client = new BoardClient({ url: syncUrl, boardId, token });
+    const store = typeof indexedDB === "undefined" ? undefined : indexedDbStore(boardId);
+    const client = new BoardClient({ url: syncUrl, boardId, token, store });
     const editor = new BoardEditor(client.doc);
+    let reopening = false;
     const stop = client.subscribe(() => {
-      const { me, connection } = client.state;
-      editor.setCanEdit(connection !== "denied" && me !== null && can(me.role, "edit"));
+      const { me, connection, refused } = client.state;
+      editor.setCanEdit(connection !== "denied" && !refused && me !== null && can(me.role, "edit"));
+      if (refused && !reopening) {
+        reopening = true;
+        setNotice("You can no longer edit this board, so changes made here that were not saved have been removed.");
+        setGeneration((n) => n + 1);
+      }
     });
     client.connect();
     setSession({ boardId, token, client, editor });
@@ -77,7 +87,7 @@ export function Board({
       editor.destroy();
       client.destroy();
     };
-  }, [boardId, syncUrl, sessionToken]);
+  }, [boardId, syncUrl, sessionToken, generation]);
 
   if (missingToken) {
     return (
@@ -90,7 +100,7 @@ export function Board({
       </main>
     );
   }
-  return session && <Workspace {...session} />;
+  return session && <Workspace {...session} notice={notice} onDismiss={() => setNotice(null)} />;
 }
 
 /**
@@ -108,7 +118,14 @@ function takeToken(boardId: string): string | null {
   return token;
 }
 
-function Workspace({ boardId, token, client, editor }: Session) {
+function Workspace({
+  boardId,
+  token,
+  client,
+  editor,
+  notice,
+  onDismiss,
+}: Session & { notice: string | null; onDismiss: () => void }) {
   useSyncExternalStore(editor.subscribe, () => editor.version, () => 0);
   const state = useSyncExternalStore(client.subscribe, () => client.state, () => client.state);
   const [panel, setPanel] = useState<"ai" | "share" | null>(null);
@@ -120,6 +137,14 @@ function Workspace({ boardId, token, client, editor }: Session) {
     <div className="board">
       <Canvas client={client} editor={editor} />
       <TextBox key={editor.editingId} editor={editor} />
+      {notice && (
+        <div className="notice" role="alert">
+          <span>{notice}</span>
+          <button type="button" onClick={onDismiss}>
+            OK
+          </button>
+        </div>
+      )}
       <div className="toolbar" role="toolbar" aria-label="Tools">
         {TOOLS.map(({ tool, label }) => (
           <button
@@ -164,7 +189,7 @@ function Workspace({ boardId, token, client, editor }: Session) {
       )}
       <div className="status" role="status">
         {state.me && `${state.me.name} (${state.me.role}) · `}
-        {statusText(state.connection, state.saved)}
+        {statusText(state)}
       </div>
     </div>
   );
@@ -172,15 +197,12 @@ function Workspace({ boardId, token, client, editor }: Session) {
 
 const isShape = (tool: Tool): tool is ObjectType => tool !== "select" && tool !== "hand";
 
-function statusText(connection: BoardClient["state"]["connection"], saved: boolean): string {
-  switch (connection) {
-    case "online":
-      return saved ? "Saved" : "Saving…";
-    case "denied":
-      return "You do not have access to this board";
-    default:
-      return saved ? "Reconnecting…" : "Offline. Keep this tab open to keep your changes";
-  }
+function statusText({ connection, saved, onDevice }: SyncState): string {
+  if (connection === "denied") return "You do not have access to this board";
+  if (connection === "online") return saved ? "Saved" : "Syncing…";
+  const where = connection === "connecting" ? "Connecting…" : "Offline";
+  if (saved) return where;
+  return onDevice ? `${where} · Your changes are kept on this device` : `${where} · Keep this tab open to keep your changes`;
 }
 
 function Canvas({ client, editor }: Pick<Session, "client" | "editor">) {

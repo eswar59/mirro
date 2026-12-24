@@ -117,7 +117,10 @@ function attach(socket: WebSocket, room: Room, access: Access, deps: Deps, onLea
         break;
       case Message.Update: {
         // Enforced here, not in the browser: read-only people cannot change the board.
-        if (!canEdit) return;
+        if (!canEdit) {
+          send(socket, Message.Refused, "You cannot edit this board");
+          return;
+        }
         Y.applyUpdate(doc, message.bytes(), socket);
         const count = ++received;
         void room.saveSoon().then(() => send(socket, Message.Saved, count));

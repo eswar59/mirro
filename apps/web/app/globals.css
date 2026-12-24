@@ -77,6 +77,25 @@ button[aria-pressed="true"] {
   margin: 4px 6px;
   background: #dee2e6;
 }
+.notice {
+  position: absolute;
+  top: 70px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  max-width: min(560px, 90vw);
+  padding: 10px 14px;
+  border: 1px solid #f1c27d;
+  border-radius: 10px;
+  background: #fff8e6;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 8%);
+  font-size: 14px;
+}
+.notice[role="alert"] {
+  color: #5c3d00;
+}
 .status {
   bottom: 12px;
   padding: 6px 12px;

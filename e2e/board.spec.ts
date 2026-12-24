@@ -93,6 +93,54 @@ test("a viewer sees changes live but cannot edit", async ({ browser, request }) 
   expect((await list(request, session))[0]).toMatchObject({ x: 300, y: 300 });
 });
 
+/** Rows the page has kept in IndexedDB for this board. Only call it after the app opened the database. */
+const storedRows = (page: Page, boardId: string) =>
+  page.evaluate(
+    (id) =>
+      new Promise<number>((resolve, reject) => {
+        const open = indexedDB.open("mirro");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const count = db.transaction("updates").objectStore("updates").index("board").count(IDBKeyRange.only(id));
+          count.onsuccess = () => {
+            db.close();
+            resolve(count.result);
+          };
+          count.onerror = () => reject(count.error);
+        };
+      }),
+    boardId,
+  );
+
+test("an edit made offline survives a closed tab, and merges when the board is opened again", async ({
+  browser,
+  request,
+}) => {
+  const session = await newSession(request);
+  const ana = await open(browser, session, "owner");
+  const ben = await open(browser, session, "editor");
+  const before = await storedRows(ben, session.board_id);
+
+  await ben.context().setOffline(true);
+  await expect(ben.locator(".status")).toContainText("Offline");
+  await draw(ben, "Rectangle", [300, 300], [420, 380]);
+  await expect(ben.locator(".status")).toContainText("Offline · Your changes are kept on this device");
+  // The write to IndexedDB takes a few milliseconds. Wait for it, then close the tab.
+  await expect.poll(() => storedRows(ben, session.board_id)).toBeGreaterThan(before);
+  const context = ben.context();
+  await ben.close();
+  await context.setOffline(false);
+  await expectCount(ana, 0);
+
+  const again = await context.newPage();
+  await again.goto(`/board/${session.board_id}?token=${session.editor_token}`);
+  await expectCount(again, 1);
+  await expectCount(ana, 1);
+  await expect(again.locator(".status")).toContainText("(editor) · Saved");
+  expect(await list(request, session)).toHaveLength(1);
+});
+
 test("6 browsers and REST edit at once, one of them offline, and nothing is lost", async ({
   browser,
   request,
@@ -103,7 +151,7 @@ test("6 browsers and REST edit at once, one of them offline, and nothing is lost
   );
   const offline = pages[5]!;
   await offline.context().setOffline(true);
-  await expect(offline.locator(".status")).toContainText("Reconnecting");
+  await expect(offline.locator(".status")).toContainText("Offline");
 
   await Promise.all([
     ...pages.map(async (page, i) => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { clearLocalBoards } from "@mirro/sync-client";
 import { useRouter } from "next/navigation";
 import { send } from "./request";
 
@@ -10,6 +11,7 @@ export function LogoutButton() {
       type="button"
       onClick={async () => {
         await send("/api/auth/logout", "POST");
+        await clearLocalBoards();
         router.push("/");
         router.refresh();
       }}

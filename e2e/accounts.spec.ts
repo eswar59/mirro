@@ -83,3 +83,41 @@ test("a wrong password is refused, and logging out ends the session", async ({ p
   await page.getByRole("button", { name: "Log in" }).click();
   await expect(page.getByRole("heading", { name: "Your boards" })).toBeVisible();
 });
+
+test("an edit made offline after losing edit rights is refused, and the person is told", async ({ browser }) => {
+  test.setTimeout(90_000);
+  const ana = await newPerson(browser);
+  await ana.goto("/signup");
+  await signUp(ana, "Ana");
+  await ana.getByLabel("New board title").fill("Offline plan");
+  await ana.getByRole("button", { name: "New board" }).click();
+  await expect(ana.locator(".status")).toContainText("Ana (owner) · Saved");
+  await ana.getByRole("button", { name: "Share" }).click();
+  await ana.getByRole("button", { name: "Create link" }).click();
+  const link = await ana.getByLabel("New share link").inputValue();
+
+  const ben = await newPerson(browser);
+  await ben.goto("/signup");
+  await signUp(ben, "Ben");
+  await expect(ben.getByRole("heading", { name: "Your boards" })).toBeVisible();
+  await ben.goto(link);
+  await ben.getByRole("button", { name: "Join as editor" }).click();
+  await expect(ben.locator(".status")).toContainText("Ben (editor) · Saved");
+
+  await ben.context().setOffline(true);
+  await expect(ben.locator(".status")).toContainText("Offline");
+  await ben.getByRole("button", { name: "Sticky", exact: true }).click();
+  await ben.mouse.click(400, 400);
+  await ben.keyboard.press("Escape");
+  await expect(ben.locator(".status")).toContainText("Your changes are kept on this device");
+
+  await expect(ana.getByText("Joined by link")).toBeVisible();
+  await ana.getByLabel("Board role of Ben").selectOption("viewer");
+  await expect(ana.getByLabel("Board role of Ben")).toHaveValue("viewer");
+  await ben.context().setOffline(false);
+
+  await expect(ben.locator(".notice")).toContainText("You can no longer edit this board");
+  await expect(ben.locator("canvas")).toHaveAccessibleName("Board with 0 objects");
+  await expect(ben.locator(".status")).toContainText("Ben (viewer) · Saved");
+  await expect(ana.locator("canvas")).toHaveAccessibleName("Board with 0 objects");
+});

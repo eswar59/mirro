@@ -1,8 +1,9 @@
+import "fake-indexeddb/auto";
 import { signToken } from "@mirro/auth";
 import { type Db, createEvalBoard, schema } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
 import { type Role, createObject, getObject, listObjects, updateObject } from "@mirro/shared";
-import { BoardClient, Message, encodeMessage } from "@mirro/sync-client";
+import { BoardClient, type LocalStore, Message, encodeMessage, indexedDbStore } from "@mirro/sync-client";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
@@ -38,14 +39,14 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function openWith(token: string, board = boardId): BoardClient {
-  const client = new BoardClient({ url: `ws://localhost:${server.port}`, boardId: board, token });
+function openWith(token: string, board = boardId, store?: LocalStore): BoardClient {
+  const client = new BoardClient({ url: `ws://localhost:${server.port}`, boardId: board, token, store });
   clients.push(client);
   client.connect();
   return client;
 }
-async function online(role: Role = "editor"): Promise<BoardClient> {
-  const client = openWith(await signToken(userIds[role], authSecret));
+async function online(role: Role = "editor", store?: LocalStore): Promise<BoardClient> {
+  const client = openWith(await signToken(userIds[role], authSecret), boardId, store);
   await until(() => client.state.connection === "online");
   return client;
 }
@@ -161,6 +162,103 @@ describe("offline and restart", () => {
     expect(await savedRows()).toBe(0);
     await server.close();
     expect(await savedRows()).toBe(1);
+  });
+});
+
+describe("a copy on this device", () => {
+  /** Each person has their own browser, so their own store. */
+  const deviceOf = (role: Role) => indexedDbStore(`${boardId}:${role}`);
+  const notify = (userId: string) =>
+    fetch(`http://localhost:${server.port}/internal/users/${userId}/access-changed`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${internalSecret}` },
+    });
+  const closeTab = async (client: BoardClient) => {
+    await client.flushed();
+    client.destroy();
+  };
+
+  it("keeps edits made offline after the tab is closed, and sends them when it opens again", async () => {
+    const owner = await online("owner");
+    const ben = await online("editor", deviceOf("editor"));
+    createObject(owner.doc, { type: "sticky", text: "from Ana" });
+    await until(() => count(ben) === 1);
+    ben.disconnect();
+    const id = createObject(ben.doc, { type: "sticky", text: "written offline" });
+    expect(ben.state).toMatchObject({ connection: "offline", saved: false, onDevice: true });
+    await closeTab(ben);
+    expect(getObject(owner.doc, id)).toBeUndefined();
+
+    const reopened = openWith(await signToken(userIds.editor, authSecret), boardId, deviceOf("editor"));
+    await reopened.ready;
+    // Before connecting: both the synced object and the offline one are there.
+    expect(count(reopened)).toBe(2);
+    expect(reopened.state.saved).toBe(false);
+    await until(() => getObject(owner.doc, id)?.text === "written offline");
+    await until(() => reopened.state.saved);
+    expect((await deviceOf("editor").load()).saved).toBe(true);
+  });
+
+  it("merges two people who both edited offline and closed their tabs", async () => {
+    const owner = await online("owner", deviceOf("owner"));
+    const ben = await online("editor", deviceOf("editor"));
+    const id = createObject(owner.doc, { type: "sticky", text: "Plan" });
+    await until(() => getObject(ben.doc, id));
+    owner.disconnect();
+    ben.disconnect();
+    updateObject(owner.doc, id, { text: "Plan A" });
+    createObject(owner.doc, { type: "rect" });
+    updateObject(ben.doc, id, { x: 500 });
+    createObject(ben.doc, { type: "ellipse" });
+    await Promise.all([closeTab(owner), closeTab(ben)]);
+
+    const [a, b] = [await online("owner", deviceOf("owner")), await online("editor", deviceOf("editor"))];
+    await until(() => count(a) === 3 && contents(a) === contents(b));
+    expect(getObject(a.doc, id)).toMatchObject({ text: "Plan A", x: 500 });
+    await until(() => a.state.saved && b.state.saved);
+  });
+
+  it("refuses edits made offline by someone who lost edit rights meanwhile, and clears their copy", async () => {
+    const owner = await online("owner");
+    const ben = await online("editor", deviceOf("editor"));
+    ben.disconnect();
+    createObject(ben.doc, { type: "sticky", text: "too late" });
+    await ben.flushed();
+    await db.update(schema.workspaceMembers).set({ role: "viewer" }).where(eq(schema.workspaceMembers.userId, userIds.editor));
+    ben.connect();
+    await until(() => ben.state.refused);
+    expect(ben.state.me?.role).toBe("viewer");
+    expect(await deviceOf("editor").load()).toEqual({ updates: [], saved: true });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(count(owner)).toBe(0);
+
+    const reopened = await online("viewer");
+    await until(() => reopened.state.saved);
+    expect(count(reopened)).toBe(0);
+  });
+
+  it("tells the person when the server refuses an edit", async () => {
+    const ben = await online("editor", deviceOf("editor"));
+    await db.update(schema.workspaceMembers).set({ role: "viewer" }).where(eq(schema.workspaceMembers.userId, userIds.editor));
+    await notify(userIds.editor);
+    await until(() => ben.state.me?.role === "viewer");
+    const forged = new Y.Doc();
+    createObject(forged, { type: "rect" });
+    socketOf(ben).send(encodeMessage(Message.Update, Y.encodeStateAsUpdate(forged)));
+    await until(() => ben.state.refused);
+  });
+
+  it("removes the copy when access to the board is gone", async () => {
+    const ben = await online("editor", deviceOf("editor"));
+    createObject(ben.doc, { type: "sticky" });
+    await until(() => ben.state.saved);
+    await ben.flushed();
+    expect((await deviceOf("editor").load()).updates.length).toBeGreaterThan(0);
+    await db.delete(schema.workspaceMembers).where(eq(schema.workspaceMembers.userId, userIds.editor));
+    await notify(userIds.editor);
+    await until(() => ben.state.connection === "denied");
+    await ben.flushed();
+    expect((await deviceOf("editor").load()).updates).toEqual([]);
   });
 });
 

@@ -15,6 +15,8 @@ export const Message = {
   Awareness: 4,
   /** server -> client: how many of your Update messages are in the database */
   Saved: 5,
+  /** server -> client: an Update was not applied, because you cannot edit this board */
+  Refused: 6,
 } as const;
 
 /** Close codes that mean "do not retry". */
