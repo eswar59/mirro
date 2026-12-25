@@ -11,6 +11,8 @@ export interface Comment {
   id: string;
   author_id: string | null;
   author: string;
+  /** Written by the AI review: there is no person to reply to. */
+  by_ai: boolean;
   body: string;
   mentions: string[];
   created_at: string;
@@ -305,7 +307,7 @@ export function CommentsPanel({
           {thread.comments.map((comment) => (
             <div key={comment.id} className="comment">
               <div>
-                <strong>{comment.author}</strong> <small>{when(comment.created_at)}</small>
+                <strong>{comment.author}</strong> {comment.by_ai && <span className="ai-badge">AI</span>} <small>{when(comment.created_at)}</small>
               </div>
               <p>{withMentions(comment.body, comment.mentions.flatMap((id) => names.get(id) ?? []))}</p>
             </div>

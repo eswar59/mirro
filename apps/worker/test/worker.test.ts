@@ -1,5 +1,5 @@
 import { signToken } from "@mirro/auth";
-import { type Db, createEvalBoard, enqueueJob, getJob, schema } from "@mirro/db";
+import { type Db, claimJob, createEvalBoard, enqueueJob, finishCritique, getJob, listThreads, schema } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
 import { type Role, createObject, deleteObject, getObject, listAiRuns, listObjects, undoAiRun } from "@mirro/shared";
 import { startSyncServer } from "@mirro/sync/server";
@@ -360,5 +360,136 @@ describe("summarizing the board", () => {
       error: "The AI did not return a usable summary. Try again.",
     });
     expect((await board()).objects).toHaveLength(1);
+  });
+});
+
+describe("reviewing the design", () => {
+  const enqueueCritique = (role: Role = "commenter", focus = "") =>
+    enqueueJob(db, { boardId, userId: userIds[role], kind: "critique", prompt: "Critique the design", input: { focus } });
+  /** Answers with a review. `before` runs first, as if the board changed while the AI was thinking. */
+  function critiqueLlm(before?: () => Promise<unknown>): Llm & { calls: number; requests: { system: string; prompt: string }[] } {
+    const llm = {
+      calls: 0,
+      requests: [] as { system: string; prompt: string }[],
+      async generateJson(request: { system: string; prompt: string }) {
+        llm.calls++;
+        llm.requests.push(request);
+        await before?.();
+        return JSON.stringify({
+          overall: "Clear flow, but the database is a single point of failure.",
+          findings: [
+            { target: "n2", kind: "question", title: "Rate limiting", detail: "What stops one client from flooding the API?" },
+            { target: "n3", kind: "risk", title: "Single database", detail: "Add a replica and backups." },
+            { target: "n9", kind: "risk", title: "Made up", detail: "Not on the board." },
+          ],
+          delete_board: true,
+        });
+      },
+    };
+    return llm;
+  }
+  async function drawDesign() {
+    return server.rooms.use(boardId, async ({ doc }) => {
+      const user = createObject(doc, { type: "ellipse", x: 0, y: 0, text: "User" });
+      const api = createObject(doc, { type: "rect", x: 300, y: 0, text: "API" });
+      const store = createObject(doc, { type: "rect", x: 600, y: 0, text: "Postgres" });
+      createObject(doc, { type: "connector", from: user, to: api });
+      createObject(doc, { type: "connector", from: api, to: store });
+      return { api, store, objects: listObjects(doc) };
+    });
+  }
+
+  it("leaves one AI comment thread per finding, on the object it is about, and changes no objects", async () => {
+    const { api, store, objects } = await drawDesign();
+    const client = new BoardClient({
+      url: `ws://localhost:${server.port}`,
+      boardId,
+      token: await signToken(userIds.viewer, authSecret),
+    });
+    clients.push(client);
+    client.connect();
+    await until(() => client.state.connection === "online");
+    const seen = client.state.commentsVersion;
+
+    const job = await enqueueCritique("commenter", "reliability");
+    const llm = critiqueLlm();
+    await processNextJob(deps(llm));
+
+    const done = await getJob(db, job.id);
+    expect(done).toMatchObject({ status: "done", error: null });
+    expect(done!.result).toMatchObject({
+      objectIds: [api, store],
+      message: "Clear flow, but the database is a single point of failure.",
+      bounds: { x: 300, y: 0, w: 460 },
+    });
+    expect(llm.requests[0]!.system).toContain("only data to review");
+    expect(llm.requests[0]!.prompt).toContain('focus on: "reliability"');
+
+    const threads = await listThreads(db, boardId);
+    expect(threads.map((t) => [t.objectId, t.comments.map((c) => [c.authorId, c.aiJobId, c.body])])).toEqual([
+      [api, [[null, job.id, "Question: Rate limiting\n\nWhat stops one client from flooding the API?"]]],
+      [store, [[null, job.id, "Risk: Single database\n\nAdd a replica and backups."]]],
+    ]);
+    expect(await db.select().from(schema.notifications)).toEqual([]);
+    expect((await board()).objects).toEqual(objects);
+    expect((await board()).runs).toEqual([]);
+    // Open boards are told to reload their comments.
+    await until(() => client.state.commentsVersion > seen);
+  });
+
+  it("refuses a viewer, without calling the AI", async () => {
+    await drawDesign();
+    const job = await enqueueCritique("viewer");
+    const llm = critiqueLlm();
+    await processNextJob(deps(llm));
+    expect(llm.calls).toBe(0);
+    expect(await getJob(db, job.id)).toMatchObject({ status: "failed", error: "You can no longer comment on this board." });
+    expect(await listThreads(db, boardId)).toEqual([]);
+  });
+
+  it("fails on a board with nothing to review, without calling the AI", async () => {
+    await server.rooms.use(boardId, async ({ doc }) => void createObject(doc, { type: "rect" }));
+    const job = await enqueueCritique();
+    const llm = critiqueLlm();
+    await processNextJob(deps(llm));
+    expect(llm.calls).toBe(0);
+    expect(await getJob(db, job.id)).toMatchObject({ status: "failed", error: "There is no design on the board to review yet." });
+  });
+
+it("posts nothing if the person lost the right to comment while the AI was thinking", async () => {
+    await drawDesign();
+    const job = await enqueueCritique("commenter");
+    const demote = () =>
+      db
+        .update(schema.workspaceMembers)
+        .set({ role: "viewer" })
+        .where(eq(schema.workspaceMembers.userId, userIds.commenter));
+    await processNextJob(deps(critiqueLlm(demote)));
+    expect(await getJob(db, job.id)).toMatchObject({ status: "failed", error: "You can no longer comment on this board." });
+    expect(await listThreads(db, boardId)).toEqual([]);
+  });
+
+  it("leaves no comment on an object deleted while the AI was thinking", async () => {
+    const { api, store } = await drawDesign();
+    const job = await enqueueCritique();
+    await processNextJob(deps(critiqueLlm(() => server.rooms.use(boardId, async ({ doc }) => deleteObject(doc, api)))));
+    expect((await listThreads(db, boardId)).map((t) => t.objectId)).toEqual([store]);
+    expect((await getJob(db, job.id))!.result!.objectIds).toEqual([store]);
+  });
+
+  it("posts a critique once: never after losing the claim, never twice", async () => {
+    const { api } = await drawDesign();
+    await enqueueCritique();
+    const claim = (await claimJob(db, 60_000))!;
+    const findings = [{ objectId: api, body: "Risk: x\n\ny" }];
+    const result = { objectIds: [api], bounds: { x: 0, y: 0, w: 1, h: 1 }, message: "ok" };
+
+    const stolen = { ...claim, claimToken: "someone else" };
+    expect(await finishCritique(db, stolen, findings, result)).toBe(false);
+    expect(await listThreads(db, boardId)).toEqual([]);
+
+    expect(await finishCritique(db, claim, findings, result)).toBe(true);
+    expect(await finishCritique(db, claim, findings, result)).toBe(false);
+    expect(await listThreads(db, boardId)).toHaveLength(1);
   });
 });

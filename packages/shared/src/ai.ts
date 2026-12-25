@@ -2,11 +2,20 @@ import * as Y from "yjs";
 import { z } from "zod";
 import { InvalidObjectError, createObject, getObject, objectsOf, updateObject } from "./board";
 import { createObjectSchema } from "./objects";
+import type { Permission } from "./roles";
 
 export const JOB_STATUSES = ["queued", "generating", "applying", "done", "failed"] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
-export const JOB_KINDS = ["diagram", "cluster", "summary"] as const;
+export const JOB_KINDS = ["diagram", "cluster", "summary", "critique"] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
+/** A critique only adds comments, so commenters may ask for one; the others change the board. */
+export const JOB_PERMISSION: Record<JobKind, Permission> = {
+  diagram: "edit",
+  cluster: "edit",
+  summary: "edit",
+  critique: "comment",
+};
+export const MAX_FOCUS_LENGTH = 500;
 
 export const MAX_PROMPT_LENGTH = 1000;
 export const MAX_NODES = 30;
@@ -26,6 +35,11 @@ export const clusterRequestSchema = z.object({
     .max(MAX_CLUSTER_NOTES)
     .transform((ids) => [...new Set(ids)])
     .refine((ids) => ids.length >= MIN_CLUSTER_NOTES),
+});
+
+/** What to look at most, optionally: "security", "scaling to a million users"... */
+export const critiqueRequestSchema = z.object({
+  focus: z.string().trim().max(MAX_FOCUS_LENGTH).default(""),
 });
 
 /** What the LLM must send back. Checked before anything touches the board. */

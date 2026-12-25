@@ -4,13 +4,15 @@ import {
   type Db,
   claimJob,
   failJob,
+  finishCritique,
   finishJob,
   getBoardAccess,
   markApplying,
   retryJobLater,
 } from "@mirro/db";
-import { type BoardObject, MIN_CLUSTER_NOTES, can } from "@mirro/shared";
+import { type BoardObject, JOB_PERMISSION, MIN_CLUSTER_NOTES, can } from "@mirro/shared";
 import { CLUSTER_JSON_SCHEMA, CLUSTER_SYSTEM_PROMPT, clusterPrompt, layoutClusters, parseClusters } from "./cluster";
+import { CRITIQUE_JSON_SCHEMA, CRITIQUE_SYSTEM_PROMPT, commentBody, critiquePrompt, parseCritique } from "./critique";
 import { DIAGRAM_JSON_SCHEMA, DIAGRAM_SYSTEM_PROMPT, parseDiagram } from "./diagram";
 import { type Box, type RunObject, buildRunObjects, placeBeside } from "./layout";
 import { type Llm, PermanentError, RetryableError } from "./llm";
@@ -37,6 +39,8 @@ const UNUSABLE_CLUSTER = "The AI could not sort these notes. Try again.";
 const NOTES_GONE = "The selected sticky notes are no longer on the board.";
 const UNUSABLE_SUMMARY = "The AI did not return a usable summary. Try again.";
 const NOTHING_TO_SUMMARIZE = "There is nothing on the board to summarize yet.";
+const UNUSABLE_CRITIQUE = "The AI did not return a usable review. Try again.";
+const NOTHING_TO_CRITIQUE = "There is no design on the board to review yet.";
 
 /** Builds the run from the board as it is just before it is applied. */
 type Plan = (existing: BoardObject[]) => {
@@ -82,11 +86,12 @@ async function runJob(deps: WorkerDeps, job: AiJob): Promise<void> {
     return;
   }
   try {
-    await requireEditor(db, job);
+    await requireRole(db, job);
+    if (job.kind === "critique") return await runCritique(deps, job);
     const plan = await PLANNERS[job.kind](deps, job);
     if (!(await markApplying(db, job))) return; // another worker took over
     // Checked again: the person may have lost edit rights while the AI was working.
-    const by = await requireEditor(db, job);
+    const by = await requireRole(db, job);
 
     const existing = await boardObjects(deps, job);
     const { objects, moves = [], bounds } = plan(existing);
@@ -110,18 +115,60 @@ async function runJob(deps: WorkerDeps, job: AiJob): Promise<void> {
     if (job.attempts < MAX_CLAIMS) {
       await retryJobLater(db, job, (deps.retryDelayMs ?? 5_000) * job.attempts);
     } else {
-      await failJob(db, job, "Something went wrong while drawing. Try again.");
+      await failJob(db, job, "Something went wrong while the AI was working. Try again.");
     }
   }
 }
 
-async function requireEditor(db: Db, job: AiJob): Promise<string> {
+/** The person must still be allowed to do what the job does. Returns their name. */
+async function requireRole(db: Db, job: AiJob): Promise<string> {
   const access = await getBoardAccess(db, job.boardId, job.userId);
   if (!access.boardExists) throw new PermanentError("The board no longer exists.");
-  if (!access.role || !can(access.role, "edit")) {
-    throw new PermanentError("You can no longer edit this board.");
+  const permission = JOB_PERMISSION[job.kind];
+  if (!access.role || !can(access.role, permission)) {
+    throw new PermanentError(permission === "comment" ? "You can no longer comment on this board." : "You can no longer edit this board.");
   }
   return access.userName ?? "Someone";
+}
+
+/**
+ * Reviews the design and leaves one comment thread per finding, on the object it
+ * is about. It changes no objects, so it is not an AI run: the comments are the result.
+ */
+async function runCritique(deps: WorkerDeps, job: AiJob): Promise<void> {
+  const input = critiquePrompt(await boardObjects(deps, job), job.input?.focus ?? "");
+  if (!input) throw new PermanentError(NOTHING_TO_CRITIQUE);
+  const critique = await askLlm(
+    deps,
+    { system: CRITIQUE_SYSTEM_PROMPT, prompt: input.prompt, schema: CRITIQUE_JSON_SCHEMA },
+    (text) => parseCritique(text, input.aliases),
+    UNUSABLE_CRITIQUE,
+  );
+  if (!(await markApplying(deps.db, job))) return;
+  await requireRole(deps.db, job);
+  // Objects deleted while the AI was thinking get no comments.
+  const existing = new Map((await boardObjects(deps, job)).map((o) => [o.id, o]));
+  const findings = critique.findings.filter((f) => existing.has(f.objectId));
+  const targets = [...new Set(findings.map((f) => f.objectId))].map((id) => existing.get(id)!);
+  const bounds = boxAround(targets.length > 0 ? targets : [...existing.values()]);
+  const finished = await finishCritique(
+    deps.db,
+    job,
+    findings.map((f) => ({ objectId: f.objectId, body: commentBody(f) })),
+    { objectIds: targets.map((t) => t.id), bounds, message: critique.overall },
+  );
+  if (!finished || findings.length === 0) return;
+  // The comments are saved; telling open boards to reload them is only a courtesy.
+  await callSync(deps, "POST", `${boardPath(job)}/comments-changed`, { notify: [] }).catch((error: unknown) =>
+    console.error("Could not tell the board about new comments:", error),
+  );
+}
+
+function boxAround(objects: readonly BoardObject[]): Box {
+  if (objects.length === 0) return { x: 0, y: 0, w: 0, h: 0 };
+  const x = Math.min(...objects.map((o) => o.x));
+  const y = Math.min(...objects.map((o) => o.y));
+  return { x, y, w: Math.max(...objects.map((o) => o.x + o.w)) - x, h: Math.max(...objects.map((o) => o.y + o.h)) - y };
 }
 
 async function planDiagram(deps: WorkerDeps, job: AiJob): Promise<Plan> {
@@ -175,7 +222,7 @@ async function planSummary(deps: WorkerDeps, job: AiJob): Promise<Plan> {
   return (existing) => layoutSummary(job.id, summary, placeBeside(existing));
 }
 
-const PLANNERS: Record<AiJob["kind"], (deps: WorkerDeps, job: AiJob) => Promise<Plan>> = {
+const PLANNERS: Record<Exclude<AiJob["kind"], "critique">, (deps: WorkerDeps, job: AiJob) => Promise<Plan>> = {
   diagram: planDiagram,
   cluster: planCluster,
   summary: planSummary,

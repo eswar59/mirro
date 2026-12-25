@@ -179,7 +179,8 @@ function publicThread(thread: ThreadView) {
     comments: thread.comments.map((c) => ({
       id: c.id,
       author_id: c.authorId,
-      author: c.authorName ?? "Deleted user",
+      author: c.authorName ?? (c.aiJobId ? AI_AUTHOR : "Deleted user"),
+      by_ai: c.aiJobId !== null,
       body: c.body,
       mentions: c.mentions,
       created_at: c.createdAt,
@@ -188,6 +189,7 @@ function publicThread(thread: ThreadView) {
 }
 
 const EXCERPT_LENGTH = 140;
+export const AI_AUTHOR = "Mirro AI";
 
 function publicNotification(n: NotificationView) {
   return {

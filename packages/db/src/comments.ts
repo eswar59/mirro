@@ -14,6 +14,7 @@ export interface CommentView {
   id: string;
   authorId: string | null;
   authorName: string | null;
+  aiJobId: string | null;
   body: string;
   mentions: string[];
   createdAt: Date;
@@ -81,6 +82,7 @@ export async function listThreads(db: Db, boardId: string): Promise<ThreadView[]
       threadId: comments.threadId,
       authorId: comments.authorId,
       authorName: users.name,
+      aiJobId: comments.aiJobId,
       body: comments.body,
       mentions: comments.mentions,
       createdAt: comments.createdAt,

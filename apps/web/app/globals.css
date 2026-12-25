@@ -241,6 +241,25 @@ button[aria-pressed="true"] {
 .ai-prompt {
   overflow-wrap: anywhere;
 }
+.ai-badge {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #e5dbff;
+  color: #5f3dc4;
+  font-size: 11px;
+  font-weight: 600;
+}
+.ai-review {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: #f1f3f5;
+  font-size: 14px;
+}
+.ai-review p {
+  margin: 0;
+}
 .ai-status,
 .muted,
 .side-panel small {

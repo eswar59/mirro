@@ -2,7 +2,7 @@ import type { JobKind } from "@mirro/shared";
 import { and, asc, eq, inArray, lt, lte, or, sql } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { Db } from "./client";
-import { type JobInput, type JobResult, aiJobs } from "./schema";
+import { type JobInput, type JobResult, aiJobs, commentThreads, comments } from "./schema";
 
 export type AiJob = typeof aiJobs.$inferSelect;
 /** What a worker holds after claiming a job. */
@@ -98,3 +98,33 @@ export const retryJobLater = (db: Db, claim: Claim, delayMs: number) =>
     claimToken: null,
     runAfter: sql`now() + ${milliseconds(delayMs)}`,
   });
+
+export interface AiComment {
+  objectId: string;
+  body: string;
+}
+
+/**
+ * Finishes a critique: one comment thread per finding, written by the AI, and
+ * the job marked done, in one transaction. Only while the claim is still ours,
+ * so a retry or a second worker can never post the same critique twice.
+ */
+export async function finishCritique(
+  db: Db,
+  claim: Claim & Pick<AiJob, "boardId">,
+  findings: readonly AiComment[],
+  result: JobResult,
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const finished = await updateClaimed(tx, claim, { status: "done", result, error: null, claimToken: null });
+    if (!finished || findings.length === 0) return finished;
+    const threads = await tx
+      .insert(commentThreads)
+      .values(findings.map((f) => ({ boardId: claim.boardId, objectId: f.objectId })))
+      .returning({ id: commentThreads.id });
+    await tx.insert(comments).values(
+      findings.map((f, i) => ({ threadId: threads[i]!.id, authorId: null, aiJobId: claim.id, body: f.body })),
+    );
+    return true;
+  });
+}

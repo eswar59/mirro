@@ -107,14 +107,18 @@ export const boardSnapshots = pgTable("board_snapshots", {
 
 export const jobStatusEnum = pgEnum("job_status", JOB_STATUSES);
 
-/** What a job works on besides its prompt: the notes of a cluster job. */
+/** What a job works on besides its prompt: the notes of a cluster job, the focus of a critique. */
 export interface JobInput {
   noteIds?: string[];
+  /** A critique: what to look at most. */
+  focus?: string;
 }
 
 export interface JobResult {
   objectIds: string[];
   bounds: { x: number; y: number; w: number; h: number };
+  /** A sentence for the person who asked: the overall verdict of a critique. */
+  message?: string;
 }
 
 /** The AI job queue. Workers claim rows with FOR UPDATE SKIP LOCKED. */
@@ -190,6 +194,8 @@ export const comments = pgTable(
       .notNull()
       .references(() => commentThreads.id, { onDelete: "cascade" }),
     authorId: text("author_id").references(() => users.id, { onDelete: "set null" }),
+    /** Set when the AI wrote it (a critique). Such comments have no author. */
+    aiJobId: text("ai_job_id").references(() => aiJobs.id, { onDelete: "set null" }),
     body: text("body").notNull(),
     /** People mentioned who could open the board when the comment was written. */
     mentions: jsonb("mentions").$type<string[]>().notNull().default([]),

@@ -57,6 +57,12 @@ const JOB_LABELS: Record<JobKind, Record<Exclude<JobStatus, "failed">, string>> 
     applying: "Placing the summary…",
     done: "Done. The summary is on the board.",
   },
+  critique: {
+    queued: "Waiting for the AI…",
+    generating: "The AI is reviewing the design…",
+    applying: "Leaving comments…",
+    done: "Done. The AI left its review as comments.",
+  },
 };
 
 interface Session {
@@ -360,7 +366,14 @@ function Workspace({
         />
       )}
       {panel === "ai" && (
-        <AiPanel boardId={boardId} token={token} editor={editor} onClose={() => setPanel(null)} />
+        <AiPanel
+          boardId={boardId}
+          token={token}
+          editor={editor}
+          canComment={canComment}
+          onShowComments={() => setPanel("comments")}
+          onClose={() => setPanel(null)}
+        />
       )}
       {panel === "comments" && (
         <CommentsPanel
@@ -718,7 +731,7 @@ interface Job {
   kind: JobKind;
   status: JobStatus;
   error: string | null;
-  result: { bounds: Rect } | null;
+  result: { bounds: Rect; objectIds: string[]; message?: string } | null;
 }
 
 /** Starts AI jobs (a diagram, grouping notes), follows them, and lists what the AI has done here. */
@@ -726,14 +739,19 @@ function AiPanel({
   boardId,
   token,
   editor,
+  canComment,
+  onShowComments,
   onClose,
 }: {
   boardId: string;
   token: string;
   editor: BoardEditor;
+  canComment: boolean;
+  onShowComments: () => void;
   onClose: () => void;
 }) {
   const [prompt, setPrompt] = useState("");
+  const [focus, setFocus] = useState("");
   const [job, setJob] = useState<Job | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const running = job !== null && job.status !== "done" && job.status !== "failed";
@@ -838,10 +856,47 @@ function AiPanel({
           </button>
         </section>
       )}
+      {canComment && (
+        <form
+          className="ai-section"
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            void start("critique", { focus });
+          }}
+        >
+          <h3>Review the design</h3>
+          <p className="muted">The AI looks for risks and gaps in the system design and leaves them as comments.</p>
+          <input
+            aria-label="What should the review focus on?"
+            placeholder="Focus (optional): security, scaling…"
+            maxLength={500}
+            value={focus}
+            onChange={(e) => setFocus(e.target.value)}
+          />
+          <button type="submit" className="primary" disabled={running}>
+            Review
+          </button>
+        </form>
+      )}
       {status && (
         <p className="ai-status" aria-live="polite">
           {status}
         </p>
+      )}
+      {job?.kind === "critique" && job.status === "done" && job.result && (
+        <div className="ai-review">
+          {job.result.message && <p>{job.result.message}</p>}
+          <p className="muted">
+            {job.result.objectIds.length === 0
+              ? "No comments were needed."
+              : `Comments on ${job.result.objectIds.length} ${job.result.objectIds.length === 1 ? "item" : "items"}.`}
+          </p>
+          {job.result.objectIds.length > 0 && (
+            <button type="button" onClick={onShowComments}>
+              Open comments
+            </button>
+          )}
+        </div>
       )}
       <h3>AI edits</h3>
       {editor.aiRuns.length === 0 ? (

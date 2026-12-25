@@ -1,6 +1,6 @@
 import { type Access, AccessError, bearerToken, requireAccess, signToken } from "@mirro/auth";
 import { type AiJob, type Db, countActiveJobs, createEvalBoard, enqueueJob, getJob } from "@mirro/db";
-import { type Permission, clusterRequestSchema, diagramRequestSchema } from "@mirro/shared";
+import { JOB_PERMISSION, type Permission, clusterRequestSchema, critiqueRequestSchema, diagramRequestSchema } from "@mirro/shared";
 import { problem } from "./http";
 
 export interface ApiDeps {
@@ -142,6 +142,26 @@ export function createApi(deps: ApiDeps) {
         userId: access.userId,
         kind: "summary",
         prompt: "Summarize the board",
+      });
+      return Response.json(publicJob(job), { status: 202 });
+    },
+
+    /** Queues a review of the design. It only leaves comments, so commenters may ask too. */
+    async createCritiqueJob(request: Request, boardId: string): Promise<Response> {
+      const access = await authorize(request, boardId, JOB_PERMISSION.critique);
+      if (access instanceof Response) return access;
+      const input = critiqueRequestSchema.safeParse((await request.json().catch(() => null)) ?? {});
+      if (!input.success) return problem(400, "Send { focus } with at most 500 characters, or nothing");
+      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
+        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
+      }
+      const { focus } = input.data;
+      const job = await enqueueJob(deps.db, {
+        boardId,
+        userId: access.userId,
+        kind: "critique",
+        prompt: focus ? `Critique the design, focusing on: ${focus}` : "Critique the design",
+        input: { focus },
       });
       return Response.json(publicJob(job), { status: 202 });
     },

@@ -1,0 +1,2 @@
+ALTER TABLE "comments" ADD COLUMN "ai_job_id" text;--> statement-breakpoint
+ALTER TABLE "comments" ADD CONSTRAINT "comments_ai_job_id_ai_jobs_id_fk" FOREIGN KEY ("ai_job_id") REFERENCES "public"."ai_jobs"("id") ON DELETE set null ON UPDATE no action;

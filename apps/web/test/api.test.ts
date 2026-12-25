@@ -1,4 +1,4 @@
-import { type Db, getJob } from "@mirro/db";
+import { type Db, claimJob, finishCritique, getJob } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
 import { type BoardObject, getObject } from "@mirro/shared";
 import { startSyncServer } from "@mirro/sync/server";
@@ -260,6 +260,53 @@ describe("AI summary jobs", () => {
     expect((await startSummary(session.viewer_token)).status).toBe(403);
     expect((await startSummary(session.commenter_token)).status).toBe(403);
     expect((await startSummary(null)).status).toBe(401);
+  });
+});
+
+describe("AI design review jobs", () => {
+  const startCritique = (token: string | null = session.commenter_token, body: unknown = {}) =>
+    api.createCritiqueJob(request(token, "POST", body), session.board_id);
+
+  it("queues a review for a commenter, with an optional focus", async () => {
+    const response = await startCritique(session.commenter_token, { focus: "  security  " });
+    expect(response.status).toBe(202);
+    const job = (await response.json()) as { job_id: string };
+    expect(job).toMatchObject({ kind: "critique", status: "queued" });
+    expect(await getJob(db, job.job_id)).toMatchObject({
+      prompt: "Critique the design, focusing on: security",
+      input: { focus: "security" },
+    });
+    const plain = (await (await startCritique(session.editor_token, "")).json()) as { job_id: string };
+    expect(await getJob(db, plain.job_id)).toMatchObject({ prompt: "Critique the design", input: { focus: "" } });
+  });
+
+  it("refuses viewers, strangers, a focus that is too long, and a busy board", async () => {
+    expect((await startCritique(session.viewer_token)).status).toBe(403);
+    expect((await startCritique(null)).status).toBe(401);
+    expect((await startCritique(session.commenter_token, { focus: "x".repeat(501) })).status).toBe(400);
+    for (let i = 0; i < MAX_ACTIVE_JOBS; i++) expect((await startCritique()).status).toBe(202);
+    expect((await startCritique()).status).toBe(429);
+  });
+
+  it("shows the AI's comments as written by Mirro AI", async () => {
+    const id = await newId(sticky);
+    await startCritique();
+    // Other tests leave jobs waiting in the same database: take them until ours comes up.
+    let claim = (await claimJob(db, 60_000))!;
+    while (claim.boardId !== session.board_id) claim = (await claimJob(db, 60_000))!;
+    await finishCritique(db, claim, [{ objectId: id, body: "Risk: x\n\ny" }], {
+      objectIds: [id],
+      bounds: { x: 0, y: 0, w: 1, h: 1 },
+    });
+    const { threads } = (await (await comments.listThreads(request(session.viewer_token), session.board_id)).json()) as {
+      threads: { object_id: string; comments: { author: string; author_id: string | null; by_ai: boolean; body: string }[] }[];
+    };
+    expect(threads).toEqual([
+      expect.objectContaining({
+        object_id: id,
+        comments: [expect.objectContaining({ author: "Mirro AI", author_id: null, by_ai: true, body: "Risk: x\n\ny" })],
+      }),
+    ]);
   });
 });
 
