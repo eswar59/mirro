@@ -20,6 +20,7 @@ import * as Y from "yjs";
 import { type ClipObject, parseClip, pasteInputs, toClip } from "./clipboard";
 import {
   type Camera,
+  FRAME_TITLE,
   type Handle,
   MIN_ZOOM,
   type Point,
@@ -36,6 +37,7 @@ import {
   unionOf,
   zoomAt,
 } from "./geometry";
+import { SpatialIndex } from "./spatial";
 
 export type Tool = "select" | "hand" | ObjectType;
 
@@ -96,6 +98,9 @@ export class BoardEditor {
 
   private readonly objects = new Map<string, BoardObject>();
   private sorted: BoardObject[] | null = null;
+  private readonly index = new SpatialIndex();
+  /** A connector's bounds follow the objects it is attached to. */
+  private readonly connectors = new Set<string>();
   private gesture: Gesture | null = null;
   private readonly undoManager: Y.UndoManager;
   private readonly listeners = new Set<() => void>();
@@ -107,6 +112,7 @@ export class BoardEditor {
 
   constructor(readonly doc: Y.Doc) {
     for (const object of listObjects(doc)) this.objects.set(object.id, object);
+    for (const id of this.objects.keys()) this.reindex(id);
     objectsOf(doc).observeDeep(this.onObjectsChanged);
     this.aiRuns = listAiRuns(doc);
     aiRunsOf(doc).observeDeep(this.onRunsChanged);
@@ -136,6 +142,14 @@ export class BoardEditor {
   }
 
   lookup = (id: string): BoardObject | undefined => this.objects.get(id);
+
+  /** Back to front: the objects that may overlap `area` (a frame's title counts as part of it). */
+  inArea(area: Rect): BoardObject[] {
+    const ids = this.index.query(area);
+    // Sorting a few is cheaper than walking all; filtering the sorted list is cheaper for many.
+    if (ids.size * 8 > this.objects.size) return this.ordered.filter((o) => ids.has(o.id));
+    return [...ids].map((id) => this.objects.get(id)!).sort(compareLayers);
+  }
 
   /** The selected objects, back to front. */
   get selection(): BoardObject[] {
@@ -235,7 +249,7 @@ export class BoardEditor {
       case "box": {
         gesture.to = p;
         const area = rectBetween(gesture.from, p);
-        const caught = this.ordered.filter((o) => inside(boundsOf(o, this.lookup), area)).map((o) => o.id);
+        const caught = this.inArea(area).filter((o) => inside(boundsOf(o, this.lookup), area)).map((o) => o.id);
         this.selectedIds = new Set([...gesture.keep, ...caught]);
         break;
       }
@@ -532,11 +546,12 @@ export class BoardEditor {
   }
 
   private hit(p: Point): BoardObject | undefined {
-    return hitTest(this.ordered, p, HIT_PIXELS / this.camera.zoom, this.lookup);
+    const tolerance = HIT_PIXELS / this.camera.zoom;
+    return hitTest(this.inArea(around(p, tolerance)), p, tolerance, this.lookup);
   }
 
   private attachable(p: Point): BoardObject | undefined {
-    const shapes = this.ordered.filter((o) => o.type !== "connector" && o.type !== "frame");
+    const shapes = this.inArea(around(p, 0)).filter((o) => o.type !== "connector" && o.type !== "frame");
     return hitTest(shapes, p, 0, this.lookup);
   }
 
@@ -561,6 +576,11 @@ export class BoardEditor {
       if (object) this.objects.set(id, object);
       else this.objects.delete(id);
     }
+    for (const id of ids) this.reindex(id);
+    for (const id of this.connectors) {
+      const c = this.objects.get(id)!;
+      if (!ids.has(id) && ((c.from && ids.has(c.from)) || (c.to && ids.has(c.to)))) this.reindex(id);
+    }
     this.sorted = null;
     if ([...this.selectedIds].some((id) => !this.objects.has(id))) {
       this.selectedIds = new Set([...this.selectedIds].filter((id) => this.objects.has(id)));
@@ -568,6 +588,15 @@ export class BoardEditor {
     if (this.editingId && !this.objects.has(this.editingId)) this.editingId = null;
     this.changed();
   };
+
+  private reindex(id: string): void {
+    const object = this.objects.get(id);
+    if (object?.type === "connector") this.connectors.add(id);
+    else this.connectors.delete(id);
+    if (!object) return this.index.delete(id);
+    const r = boundsOf(object, this.lookup);
+    this.index.set(id, object.type === "frame" ? { ...r, y: r.y - FRAME_TITLE, h: r.h + FRAME_TITLE } : r);
+  }
 
   private onRunsChanged = (): void => {
     this.aiRuns = listAiRuns(this.doc);
@@ -579,3 +608,5 @@ export class BoardEditor {
     for (const listener of this.listeners) listener();
   }
 }
+
+const around = (p: Point, r: number): Rect => ({ x: p.x - r, y: p.y - r, w: 2 * r, h: 2 * r });

@@ -20,7 +20,8 @@
     "build": "npm run build -w @mirro/web",
     "e2e": "playwright test",
     "db:migrate": "npm run migrate -w @mirro/db",
-    "e2e:crash": "playwright test --project crash --no-deps"
+    "e2e:crash": "playwright test --project crash --no-deps",
+    "seed": "tsx scripts/seed.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

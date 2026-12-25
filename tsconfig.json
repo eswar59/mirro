@@ -10,6 +10,6 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["packages/*/src", "packages/*/test", "apps/sync", "apps/worker", "e2e", "vitest.config.ts", "playwright.config.ts"],
+  "include": ["packages/*/src", "packages/*/test", "apps/sync", "apps/worker", "e2e", "scripts", "vitest.config.ts", "playwright.config.ts"],
   "exclude": ["**/node_modules"]
 }

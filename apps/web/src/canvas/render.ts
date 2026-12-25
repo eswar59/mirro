@@ -8,7 +8,6 @@ import {
   boundsOf,
   connectorLine,
   handlePosition,
-  intersects,
   rectBetween,
   toScreen,
 } from "./geometry";
@@ -22,6 +21,8 @@ const ACCENT = "#4263eb";
 const INK = "#212529";
 /** Below this zoom, text is too small to read, so it is not drawn. */
 const TEXT_MIN_ZOOM = 0.25;
+/** Below this zoom, objects are drawn as plain shapes: no outlines, arrow heads or text. */
+export const SIMPLE_ZOOM = 0.2;
 
 export interface Cursor extends Point {
   id: number;
@@ -57,9 +58,9 @@ export function render(
     w: width / camera.zoom + 2 * margin,
     h: height / camera.zoom + 2 * margin,
   };
-  for (const object of editor.ordered) {
-    if (intersects(view, boundsOf(object, editor.lookup))) drawObject(ctx, object, editor);
-  }
+  const visible = editor.inArea(view);
+  if (camera.zoom < SIMPLE_ZOOM) drawSimple(ctx, visible, editor);
+  else for (const object of visible) drawObject(ctx, object, editor);
   drawDraft(ctx, editor);
   drawSelection(ctx, editor);
 
@@ -89,6 +90,27 @@ function drawObject(ctx: CanvasRenderingContext2D, object: BoardObject, editor: 
   // While a text is being edited, the text box on top shows it.
   if (object.text && editor.editingId !== object.id && editor.camera.zoom >= TEXT_MIN_ZOOM) {
     drawText(ctx, object, color);
+  }
+}
+
+function drawSimple(ctx: CanvasRenderingContext2D, objects: readonly BoardObject[], editor: BoardEditor): void {
+  ctx.lineWidth = 2 / editor.camera.zoom;
+  for (const object of objects) {
+    const color = object.color ?? DEFAULTS[object.type].color;
+    if (object.type === "connector") {
+      const { from, to } = connectorLine(object, editor.lookup);
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+    } else if (object.type === "frame") {
+      ctx.strokeStyle = "#adb5bd";
+      ctx.strokeRect(object.x, object.y, object.w, object.h);
+    } else if (object.type !== "text") {
+      ctx.fillStyle = color;
+      ctx.fillRect(object.x, object.y, object.w, object.h);
+    }
   }
 }
 
