@@ -225,3 +225,22 @@ describe("AI cluster jobs", () => {
     expect((await startCluster({ prompt: "x" })).status).toBe(400);
   });
 });
+
+describe("AI summary jobs", () => {
+  const startSummary = (token: string | null = session.editor_token) =>
+    api.createSummaryJob(request(token, "POST", {}), session.board_id);
+
+  it("queues a summary for an editor", async () => {
+    const response = await startSummary();
+    expect(response.status).toBe(202);
+    const job = (await response.json()) as { job_id: string };
+    expect(job).toMatchObject({ kind: "summary", status: "queued" });
+    expect(await getJob(db, job.job_id)).toMatchObject({ prompt: "Summarize the board", input: null });
+  });
+
+  it("refuses viewers, commenters and people who are not signed in", async () => {
+    expect((await startSummary(session.viewer_token)).status).toBe(403);
+    expect((await startSummary(session.commenter_token)).status).toBe(403);
+    expect((await startSummary(null)).status).toBe(401);
+  });
+});

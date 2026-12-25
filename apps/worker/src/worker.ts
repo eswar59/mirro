@@ -14,6 +14,7 @@ import { CLUSTER_JSON_SCHEMA, CLUSTER_SYSTEM_PROMPT, clusterPrompt, layoutCluste
 import { DIAGRAM_JSON_SCHEMA, DIAGRAM_SYSTEM_PROMPT, parseDiagram } from "./diagram";
 import { type Box, type RunObject, buildRunObjects, placeBeside } from "./layout";
 import { type Llm, PermanentError, RetryableError } from "./llm";
+import { SUMMARY_JSON_SCHEMA, SUMMARY_SYSTEM_PROMPT, layoutSummary, parseSummary, summaryPrompt } from "./summary";
 
 export interface WorkerDeps {
   db: Db;
@@ -34,6 +35,8 @@ const SYNC_TIMEOUT_MS = 15_000;
 const UNUSABLE_DIAGRAM = "The AI did not return a usable diagram. Try rewording your request.";
 const UNUSABLE_CLUSTER = "The AI could not sort these notes. Try again.";
 const NOTES_GONE = "The selected sticky notes are no longer on the board.";
+const UNUSABLE_SUMMARY = "The AI did not return a usable summary. Try again.";
+const NOTHING_TO_SUMMARIZE = "There is nothing on the board to summarize yet.";
 
 /** Builds the run from the board as it is just before it is applied. */
 type Plan = (existing: BoardObject[]) => {
@@ -80,7 +83,7 @@ async function runJob(deps: WorkerDeps, job: AiJob): Promise<void> {
   }
   try {
     await requireEditor(db, job);
-    const plan = job.kind === "cluster" ? await planCluster(deps, job) : await planDiagram(deps, job);
+    const plan = await PLANNERS[job.kind](deps, job);
     if (!(await markApplying(db, job))) return; // another worker took over
     // Checked again: the person may have lost edit rights while the AI was working.
     const by = await requireEditor(db, job);
@@ -155,6 +158,28 @@ async function planCluster(deps: WorkerDeps, job: AiJob): Promise<Plan> {
     return { objects: laid.frames, moves: laid.moves, bounds: laid.bounds };
   };
 }
+
+/**
+ * Reads the board's text and asks the LLM for a summary and action items.
+ * An empty board fails before any LLM call.
+ */
+async function planSummary(deps: WorkerDeps, job: AiJob): Promise<Plan> {
+  const input = summaryPrompt(await boardObjects(deps, job));
+  if (!input) throw new PermanentError(NOTHING_TO_SUMMARIZE);
+  const summary = await askLlm(
+    deps,
+    { system: SUMMARY_SYSTEM_PROMPT, prompt: input.prompt, schema: SUMMARY_JSON_SCHEMA },
+    parseSummary,
+    UNUSABLE_SUMMARY,
+  );
+  return (existing) => layoutSummary(job.id, summary, placeBeside(existing));
+}
+
+const PLANNERS: Record<AiJob["kind"], (deps: WorkerDeps, job: AiJob) => Promise<Plan>> = {
+  diagram: planDiagram,
+  cluster: planCluster,
+  summary: planSummary,
+};
 
 const boardPath = (job: AiJob) => `/internal/boards/${encodeURIComponent(job.boardId)}`;
 

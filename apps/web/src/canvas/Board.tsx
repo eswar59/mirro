@@ -45,6 +45,12 @@ const JOB_LABELS: Record<JobKind, Record<Exclude<JobStatus, "failed">, string>> 
     applying: "Moving the notes into themes…",
     done: "Done. The notes are grouped into themes.",
   },
+  summary: {
+    queued: "Waiting for the AI…",
+    generating: "The AI is reading the board…",
+    applying: "Placing the summary…",
+    done: "Done. The summary is on the board.",
+  },
 };
 
 interface Session {
@@ -590,6 +596,15 @@ function AiPanel({
             onClick={() => void start("cluster", { note_ids: notes.map((n) => n.id) })}
           >
             Group into themes
+          </button>
+        </section>
+      )}
+      {editor.canEdit && (
+        <section className="ai-section">
+          <h3>Summarize the board</h3>
+          <p className="muted">A short summary and action items, placed beside your work.</p>
+          <button type="button" className="primary" disabled={running} onClick={() => void start("summary", {})}>
+            Summarize
           </button>
         </section>
       )}

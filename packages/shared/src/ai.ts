@@ -5,7 +5,7 @@ import { createObjectSchema } from "./objects";
 
 export const JOB_STATUSES = ["queued", "generating", "applying", "done", "failed"] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
-export const JOB_KINDS = ["diagram", "cluster"] as const;
+export const JOB_KINDS = ["diagram", "cluster", "summary"] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 
 export const MAX_PROMPT_LENGTH = 1000;

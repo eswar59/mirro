@@ -130,6 +130,22 @@ export function createApi(deps: ApiDeps) {
       return Response.json(publicJob(job), { status: 202 });
     },
 
+    /** Queues a summary of the whole board. The worker reads the board itself. */
+    async createSummaryJob(request: Request, boardId: string): Promise<Response> {
+      const access = await authorize(request, boardId, "edit");
+      if (access instanceof Response) return access;
+      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
+        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
+      }
+      const job = await enqueueJob(deps.db, {
+        boardId,
+        userId: access.userId,
+        kind: "summary",
+        prompt: "Summarize the board",
+      });
+      return Response.json(publicJob(job), { status: 202 });
+    },
+
     async getAiJob(request: Request, boardId: string, jobId: string): Promise<Response> {
       const access = await authorize(request, boardId, "read");
       if (access instanceof Response) return access;
