@@ -1,51 +1,5 @@
-import { type APIRequestContext, type Browser, type Page, expect, test } from "@playwright/test";
-
-type Role = "owner" | "editor" | "commenter" | "viewer";
-type Session = Record<"board_id" | `${Role}_token`, string>;
-interface Item {
-  id: string;
-  type: string;
-  x: number;
-  y: number;
-  text: string;
-}
-
-async function newSession(request: APIRequestContext): Promise<Session> {
-  const response = await request.post("/api/eval/session");
-  expect(response.ok()).toBe(true);
-  return (await response.json()) as Session;
-}
-
-/** Each person gets a separate browser context, like a separate computer. */
-async function open(browser: Browser, session: Session, role: Role): Promise<Page> {
-  const page = await (await browser.newContext()).newPage();
-  await page.goto(`/board/${session.board_id}?token=${session[`${role}_token`]}`);
-  await expect(page.locator(".status")).toContainText(`(${role}) · Saved`);
-  return page;
-}
-
-const auth = (session: Session, role: Role = "editor") => ({
-  authorization: `Bearer ${session[`${role}_token`]}`,
-});
-async function list(request: APIRequestContext, session: Session): Promise<Item[]> {
-  const url = `/api/boards/${session.board_id}/objects`;
-  const response = await request.get(url, { headers: auth(session, "viewer") });
-  // If this ever fails, show what the server really sent instead of a JSON parse error.
-  if (!response.ok()) throw new Error(`GET objects: ${response.status()} ${await response.text()}`);
-  return ((await response.json()) as { objects: Item[] }).objects;
-}
-const add = (request: APIRequestContext, session: Session, data: object) =>
-  request.post(`/api/boards/${session.board_id}/objects`, { headers: auth(session), data });
-const expectCount = (page: Page, count: number) =>
-  expect(page.locator("canvas")).toHaveAccessibleName(`Board with ${count} objects`);
-
-async function draw(page: Page, tool: string, from: [number, number], to: [number, number]) {
-  await page.getByRole("button", { name: tool, exact: true }).click();
-  await page.mouse.move(...from);
-  await page.mouse.down();
-  await page.mouse.move(...to, { steps: 5 });
-  await page.mouse.up();
-}
+import { type Page, expect, test } from "@playwright/test";
+import { type Item, add, draw, expectCount, list, newSession, open } from "./helpers";
 
 test("two people draw, type, undo and refresh", async ({ browser, request }, info) => {
   const session = await newSession(request);
@@ -212,4 +166,30 @@ test("6 browsers and REST edit at once, one of them offline, and nothing is lost
 
   for (const page of pages) await expectCount(page, 60);
   expect(await list(request, session)).toHaveLength(60);
+});
+
+test("a cursor disappears for others when its owner comes back from offline without one", async ({
+  browser,
+  request,
+}) => {
+  const session = await newSession(request);
+  const ana = await open(browser, session, "owner");
+  const ben = await open(browser, session, "editor");
+  // Ben never draws his own cursor, so the two canvases match exactly when Ana shows none of his.
+  const same = async () => {
+    const [a, b] = await Promise.all([ana, ben].map((page) => page.locator("canvas").evaluate((c: HTMLCanvasElement) => c.toDataURL())));
+    return a === b;
+  };
+  await ben.mouse.move(400, 300);
+  await expect.poll(same).toBe(false);
+
+  await ben.context().setOffline(true);
+  await expect(ben.locator(".status")).toContainText("Offline");
+  await ana.waitForTimeout(500);
+  await ben.mouse.move(640, 30);
+  await ben.context().setOffline(false);
+  await expect(ben.locator(".status")).toContainText("· Saved");
+  // Well before the 30 s ping and awareness timeouts. (A browser going offline closes its connection properly;
+  // a connection that dies silently is covered by the sync unit tests.)
+  await expect.poll(same, { timeout: 10_000 }).toBe(true);
 });

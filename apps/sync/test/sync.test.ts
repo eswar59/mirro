@@ -85,6 +85,56 @@ describe("live editing", () => {
     expect(new Set(people.map(contents)).size).toBe(1);
   });
 
+  it("keeps a cursor when a reconnected browser's old connection closes later", async () => {
+    const b = await online("owner");
+    const url = `ws://localhost:${server.port}`;
+    const token = await signToken(userIds.editor, authSecret);
+    const doc = new Y.Doc();
+    const tab = (): BoardClient => {
+      const client = new BoardClient({ url, boardId, token, doc });
+      clients.push(client);
+      client.connect();
+      return client;
+    };
+    const before = tab();
+    await until(() => before.state.connection === "online");
+    before.awareness.setLocalState({ name: "Ana", n: 1 });
+    await until(() => b.awareness.getStates().get(doc.clientID)?.n === 1);
+
+    // Same browser, same Yjs client id, new connection, while the server still has the old one.
+    const after = tab();
+    await until(() => after.state.connection === "online");
+    after.awareness.setLocalState({ name: "Ana", n: 2 });
+    after.awareness.setLocalState({ name: "Ana", n: 3 });
+    await until(() => b.awareness.getStates().get(doc.clientID)?.n === 3);
+    before.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(b.awareness.getStates().get(doc.clientID)?.n).toBe(3);
+    after.destroy();
+    await until(() => !b.awareness.getStates().has(doc.clientID));
+  });
+
+  it("removes my old cursor when I come back without one, even if my old connection seems alive", async () => {
+    const b = await online("owner");
+    const url = `ws://localhost:${server.port}`;
+    const token = await signToken(userIds.editor, authSecret);
+    const doc = new Y.Doc();
+    // The old connection stays open: like one that died without the server noticing yet.
+    const dead = new BoardClient({ url, boardId, token, doc });
+    clients.push(dead);
+    dead.connect();
+    await until(() => dead.state.connection === "online");
+    dead.awareness.setLocalState({ name: "Ana", cursor: { x: 1, y: 1 } });
+    await until(() => b.awareness.getStates().get(doc.clientID)?.cursor);
+
+    // The mouse left the board while offline: the new connection starts with no cursor.
+    const back = new BoardClient({ url, boardId, token, doc });
+    clients.push(back);
+    back.awareness.setLocalState(null);
+    back.connect();
+    await until(() => !b.awareness.getStates().has(doc.clientID));
+  });
+
   it("shares cursors and removes them when a person leaves", async () => {
     const [a, b] = [await online(), await online("viewer")];
     a.awareness.setLocalState({ name: "Ana" });

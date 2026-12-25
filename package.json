@@ -19,7 +19,8 @@
     "dev:worker": "npm run dev -w @mirro/worker",
     "build": "npm run build -w @mirro/web",
     "e2e": "playwright test",
-    "db:migrate": "npm run migrate -w @mirro/db"
+    "db:migrate": "npm run migrate -w @mirro/db",
+    "e2e:crash": "playwright test --project crash --no-deps"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

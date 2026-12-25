@@ -88,7 +88,6 @@ function attach(socket: WebSocket, room: Room, access: Access, deps: Deps, onLea
   const { doc, awareness } = room;
   let current = access;
   let canEdit = can(access.role, "edit");
-  const cursorIds = new Set<number>();
   let received = 0;
   let alive = true;
 
@@ -101,8 +100,8 @@ function attach(socket: WebSocket, room: Room, access: Access, deps: Deps, onLea
     origin: unknown,
   ) => {
     if (origin === socket) {
-      for (const id of added) cursorIds.add(id);
-      for (const id of removed) cursorIds.delete(id);
+      for (const id of [...added, ...updated]) room.cursorOwners.set(id, socket);
+      for (const id of removed) if (room.cursorOwners.get(id) === socket) room.cursorOwners.delete(id);
       return;
     }
     const ids = [...added, ...updated, ...removed];
@@ -174,7 +173,9 @@ function attach(socket: WebSocket, room: Room, access: Access, deps: Deps, onLea
     stopWatching();
     doc.off("update", onDocUpdate);
     awareness.off("update", onAwarenessUpdate);
-    removeAwarenessStates(awareness, [...cursorIds], null);
+    const mine = [...room.cursorOwners].filter(([, owner]) => owner === socket).map(([id]) => id);
+    for (const id of mine) room.cursorOwners.delete(id);
+    removeAwarenessStates(awareness, mine, null);
     onLeave();
   });
   doc.on("update", onDocUpdate);

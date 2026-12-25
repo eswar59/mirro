@@ -161,9 +161,8 @@ export class BoardClient {
         // Edits from before, maybe made offline, that the server will now refuse.
         if (!can(me.role, "edit") && !this.state.saved) return this.refuse();
         this.send(Message.StateVector, Y.encodeStateVector(this.doc));
-        if (this.awareness.getLocalState()) {
-          this.send(Message.Awareness, encodeAwarenessUpdate(this.awareness, [this.doc.clientID]));
-        }
+        // Always, even "no cursor": a cursor left over from before the reconnect must disappear for others.
+        this.send(Message.Awareness, encodeAwarenessUpdate(this.awareness, [this.doc.clientID]));
         break;
       }
       case Message.StateVector:

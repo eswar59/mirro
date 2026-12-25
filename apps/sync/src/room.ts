@@ -9,6 +9,12 @@ const RETRY_DELAY_MS = 1_000;
 /** One live board: the document in memory plus everything needed to save it. */
 export class Room {
   readonly awareness: Awareness;
+  /**
+   * Which connection last sent each cursor (by Yjs client id). A browser that
+   * reconnects keeps its client id, so its old, dying connection must not
+   * remove the cursor the new one now owns.
+   */
+  readonly cursorOwners = new Map<number, unknown>();
   private unsaved: Uint8Array[] = [];
   private writing = false;
   private currentSave: Promise<void> = Promise.resolve();
