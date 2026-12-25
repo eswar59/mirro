@@ -22,6 +22,13 @@
       "when": 1798114115578,
       "tag": "0002_share_links",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798226894007,
+      "tag": "0003_ai_job_input",
+      "breakpoints": true
     }
   ]
 }

@@ -2,7 +2,7 @@ import type { JobKind } from "@mirro/shared";
 import { and, asc, eq, inArray, lt, lte, or, sql } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { Db } from "./client";
-import { type JobResult, aiJobs } from "./schema";
+import { type JobInput, type JobResult, aiJobs } from "./schema";
 
 export type AiJob = typeof aiJobs.$inferSelect;
 /** What a worker holds after claiming a job. */
@@ -13,7 +13,7 @@ const milliseconds = (ms: number) => sql`${Math.round(ms)}::integer * interval '
 
 export async function enqueueJob(
   db: Db,
-  job: { boardId: string; userId: string; kind: JobKind; prompt: string },
+  job: { boardId: string; userId: string; kind: JobKind; prompt: string; input?: JobInput },
 ): Promise<AiJob> {
   const [row] = await db.insert(aiJobs).values(job).returning();
   return row!;

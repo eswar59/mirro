@@ -1,7 +1,7 @@
 import { signToken } from "@mirro/auth";
 import { type Db, createEvalBoard, enqueueJob, getJob, schema } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
-import { type Role, createObject, listAiRuns, listObjects, undoAiRun } from "@mirro/shared";
+import { type Role, createObject, deleteObject, getObject, listAiRuns, listObjects, undoAiRun } from "@mirro/shared";
 import { startSyncServer } from "@mirro/sync/server";
 import { BoardClient } from "@mirro/sync-client";
 import { eq, sql } from "drizzle-orm";
@@ -187,5 +187,95 @@ describe("AI worker", () => {
       expect(listObjects(client.doc)[0]?.id).toBe(note);
       expect(listAiRuns(client.doc)[0]?.undone).toBe(true);
     }
+  });
+});
+
+describe("grouping sticky notes", () => {
+  /** A model that sorts notes by the first letter of their text, and also names a note that does not exist. */
+  function sortingLlm(during?: () => Promise<void>): Llm & { calls: number } {
+    const llm = {
+      calls: 0,
+      async generateJson({ prompt }: { prompt: string }) {
+        llm.calls++;
+        await during?.();
+        const notes = JSON.parse(prompt.slice(prompt.indexOf("\n") + 1)) as { id: string; text: string }[];
+        const byLetter = (letter: string) => notes.filter((n) => n.text.startsWith(letter)).map((n) => n.id);
+        return JSON.stringify({
+          themes: [
+            { title: "Fruit", notes: [...byLetter("fruit"), "n99"] },
+            { title: "Cars", notes: byLetter("car") },
+          ],
+        });
+      },
+    };
+    return llm;
+  }
+  const addNotes = (...texts: string[]) =>
+    server.rooms.use(boardId, async ({ doc }) =>
+      texts.map((text, i) => createObject(doc, { type: "sticky", x: i * 200, y: 0, text })),
+    );
+  const enqueueCluster = (noteIds: string[]) =>
+    enqueueJob(db, {
+      boardId,
+      userId: userIds.editor,
+      kind: "cluster",
+      prompt: `Group ${noteIds.length} sticky notes`,
+      input: { noteIds },
+    });
+  const inside = (o: { x: number; y: number; w: number; h: number }, f: typeof o) =>
+    o.x >= f.x && o.y >= f.y && o.x + o.w <= f.x + f.w && o.y + o.h <= f.y + f.h;
+
+  it("moves every chosen note into a labelled frame, and undo puts them back", async () => {
+    const ids = await addNotes("fruit: apple", "car: taxi", "fruit: pear", "car: bus");
+    const rect = await server.rooms.use(boardId, async ({ doc }) => createObject(doc, { type: "rect", x: 0, y: 400 }));
+    const job = await enqueueCluster([...ids, rect, "not-a-note"]);
+    const llm = sortingLlm();
+    await processNextJob(deps(llm));
+
+    expect(llm.calls).toBe(1);
+    const done = await getJob(db, job.id);
+    expect(done).toMatchObject({ status: "done", error: null });
+    const { objects, runs } = await board();
+    const frames = objects.filter((o) => o.type === "frame");
+    expect(frames.map((f) => f.text)).toEqual(["Fruit", "Cars"]);
+    const frameOf = (title: string) => frames.find((f) => f.text === title)!;
+    const at = (id: string) => objects.find((o) => o.id === id)!;
+    for (const i of [0, 2]) expect(inside(at(ids[i]!), frameOf("Fruit"))).toBe(true);
+    for (const i of [1, 3]) expect(inside(at(ids[i]!), frameOf("Cars"))).toBe(true);
+    expect(at(rect)).toMatchObject({ x: 0, y: 400 });
+    expect(runs[0]).toMatchObject({ id: job.id, kind: "cluster", by: "Editor" });
+    expect(runs[0]!.moved.map((m) => m.id).sort()).toEqual([...ids].sort());
+    expect(done!.result!.objectIds).toHaveLength(2 + 4);
+
+    await server.rooms.use(boardId, async ({ doc }) => undoAiRun(doc, job.id));
+    const after = await board();
+    expect(after.objects.filter((o) => o.type === "frame")).toEqual([]);
+    ids.forEach((id, i) => expect(after.objects.find((o) => o.id === id)).toMatchObject({ x: i * 200, y: 0 }));
+  });
+
+  it("skips a note that is deleted while the AI is working", async () => {
+    const ids = await addNotes("fruit: apple", "car: taxi", "fruit: pear");
+    const job = await enqueueCluster(ids);
+    await processNextJob(deps(sortingLlm(() => server.rooms.use(boardId, async ({ doc }) => void deleteObject(doc, ids[1]!)))));
+
+    expect((await getJob(db, job.id))?.status).toBe("done");
+    const { objects, runs } = await board();
+    expect(objects.find((o) => o.id === ids[1])).toBeUndefined();
+    expect(runs[0]!.moved.map((m) => m.id).sort()).toEqual([ids[0], ids[2]].sort());
+    // The theme that only had the deleted note gets no frame.
+    expect(objects.filter((o) => o.type === "frame").map((f) => f.text)).toEqual(["Fruit"]);
+  });
+
+  it("fails without asking the AI when fewer than two of the chosen notes are left", async () => {
+    const [only] = await addNotes("fruit: apple");
+    const job = await enqueueCluster([only!, "deleted-before"]);
+    const llm = sortingLlm();
+    await processNextJob(deps(llm));
+    expect(llm.calls).toBe(0);
+    expect(await getJob(db, job.id)).toMatchObject({
+      status: "failed",
+      error: "The selected sticky notes are no longer on the board.",
+    });
+    expect(await server.rooms.use(boardId, async ({ doc }) => getObject(doc, only!))).toMatchObject({ x: 0, y: 0 });
   });
 });

@@ -9,9 +9,10 @@ import {
   markApplying,
   retryJobLater,
 } from "@mirro/db";
-import { type BoardObject, type Diagram, can } from "@mirro/shared";
+import { type BoardObject, MIN_CLUSTER_NOTES, can } from "@mirro/shared";
+import { CLUSTER_JSON_SCHEMA, CLUSTER_SYSTEM_PROMPT, clusterPrompt, layoutClusters, parseClusters } from "./cluster";
 import { DIAGRAM_JSON_SCHEMA, DIAGRAM_SYSTEM_PROMPT, parseDiagram } from "./diagram";
-import { buildRunObjects, placeBeside } from "./layout";
+import { type Box, type RunObject, buildRunObjects, placeBeside } from "./layout";
 import { type Llm, PermanentError, RetryableError } from "./llm";
 
 export interface WorkerDeps {
@@ -30,7 +31,16 @@ export interface WorkerDeps {
 export const MAX_CLAIMS = 3;
 const LLM_TRIES = 3;
 const SYNC_TIMEOUT_MS = 15_000;
-const UNUSABLE = "The AI did not return a usable diagram. Try rewording your request.";
+const UNUSABLE_DIAGRAM = "The AI did not return a usable diagram. Try rewording your request.";
+const UNUSABLE_CLUSTER = "The AI could not sort these notes. Try again.";
+const NOTES_GONE = "The selected sticky notes are no longer on the board.";
+
+/** Builds the run from the board as it is just before it is applied. */
+type Plan = (existing: BoardObject[]) => {
+  objects: RunObject[];
+  moves?: { id: string; x: number; y: number }[];
+  bounds: Box;
+};
 
 /** Claims one job and runs it. Returns the job, or null if none was waiting. */
 export async function processNextJob(deps: WorkerDeps): Promise<AiJob | null> {
@@ -70,25 +80,23 @@ async function runJob(deps: WorkerDeps, job: AiJob): Promise<void> {
   }
   try {
     await requireEditor(db, job);
-    const diagram = await generateDiagram(deps, job.prompt);
+    const plan = job.kind === "cluster" ? await planCluster(deps, job) : await planDiagram(deps, job);
     if (!(await markApplying(db, job))) return; // another worker took over
     // Checked again: the person may have lost edit rights while the AI was working.
     const by = await requireEditor(db, job);
 
-    const path = `/internal/boards/${encodeURIComponent(job.boardId)}`;
-    const { objects: existing } = await callSync<{ objects: BoardObject[] }>(deps, "GET", `${path}/objects`);
-    const { objects, bounds } = buildRunObjects(job.id, job.prompt, diagram, placeBeside(existing));
-    const result = await callSync<{ created: string[]; alreadyApplied: boolean }>(
+    const existing = await boardObjects(deps, job);
+    const { objects, moves = [], bounds } = plan(existing);
+    const result = await callSync<{ created: string[]; moved: string[]; alreadyApplied: boolean }>(
       deps,
       "POST",
-      `${path}/ai-runs`,
-      { runId: job.id, kind: job.kind, prompt: job.prompt, by, objects },
+      `${boardPath(job)}/ai-runs`,
+      { runId: job.id, kind: job.kind, prompt: job.prompt, by, objects, moves },
     );
-    // Applied by an earlier try: report where that diagram really is.
-    const frame = existing.find((o) => o.id === `${job.id}-f`);
     await finishJob(db, job, {
-      objectIds: result.created,
-      bounds: result.alreadyApplied && frame ? { x: frame.x, y: frame.y, w: frame.w, h: frame.h } : bounds,
+      objectIds: [...result.created, ...result.moved],
+      // Applied by an earlier try: report where that result really is.
+      bounds: (result.alreadyApplied && framesAround(existing, result.created)) || bounds,
     });
   } catch (error) {
     if (error instanceof PermanentError) {
@@ -113,20 +121,74 @@ async function requireEditor(db: Db, job: AiJob): Promise<string> {
   return access.userName ?? "Someone";
 }
 
-/** Asks the LLM up to three times. Bad JSON counts as a failed try. */
-async function generateDiagram(deps: WorkerDeps, prompt: string): Promise<Diagram> {
+async function planDiagram(deps: WorkerDeps, job: AiJob): Promise<Plan> {
+  const diagram = await askLlm(
+    deps,
+    { system: DIAGRAM_SYSTEM_PROMPT, prompt: `Topic of the diagram:\n${job.prompt}`, schema: DIAGRAM_JSON_SCHEMA },
+    parseDiagram,
+    UNUSABLE_DIAGRAM,
+  );
+  return (existing) => buildRunObjects(job.id, job.prompt, diagram, placeBeside(existing));
+}
+
+/**
+ * Reads the chosen notes, asks the LLM for themes, and plans a frame per theme
+ * beside everything else. Notes deleted before the run is applied are left out.
+ */
+async function planCluster(deps: WorkerDeps, job: AiJob): Promise<Plan> {
+  const wanted = new Set(job.input?.noteIds ?? []);
+  const isWanted = (o: BoardObject) => o.type === "sticky" && wanted.has(o.id);
+  const notes = (await boardObjects(deps, job)).filter(isWanted);
+  if (notes.length < MIN_CLUSTER_NOTES) throw new PermanentError(NOTES_GONE);
+  const { prompt, aliases } = clusterPrompt(notes);
+  const themes = await askLlm(
+    deps,
+    { system: CLUSTER_SYSTEM_PROMPT, prompt, schema: CLUSTER_JSON_SCHEMA },
+    (text) => parseClusters(text, aliases),
+    UNUSABLE_CLUSTER,
+  );
+  return (existing) => {
+    const current = new Map(existing.filter(isWanted).map((o) => [o.id, o]));
+    const others = existing.filter((o) => !wanted.has(o.id));
+    const laid = layoutClusters(job.id, themes, current, placeBeside(others));
+    if (!laid) throw new PermanentError(NOTES_GONE);
+    return { objects: laid.frames, moves: laid.moves, bounds: laid.bounds };
+  };
+}
+
+const boardPath = (job: AiJob) => `/internal/boards/${encodeURIComponent(job.boardId)}`;
+
+async function boardObjects(deps: WorkerDeps, job: AiJob): Promise<BoardObject[]> {
+  return (await callSync<{ objects: BoardObject[] }>(deps, "GET", `${boardPath(job)}/objects`)).objects;
+}
+
+/** The box around the frames a run made, if they are on the board. */
+function framesAround(existing: BoardObject[], created: string[]): Box | null {
+  const ids = new Set(created);
+  const frames = existing.filter((o) => o.type === "frame" && ids.has(o.id));
+  if (frames.length === 0) return null;
+  const x = Math.min(...frames.map((f) => f.x));
+  const y = Math.min(...frames.map((f) => f.y));
+  const w = Math.max(...frames.map((f) => f.x + f.w)) - x;
+  const h = Math.max(...frames.map((f) => f.y + f.h)) - y;
+  return { x, y, w, h };
+}
+
+/** Asks the LLM up to three times. An answer `parse` cannot use counts as a failed try. */
+async function askLlm<T>(
+  deps: WorkerDeps,
+  request: { system: string; prompt: string; schema: object },
+  parse: (text: string) => T | null,
+  unusable: string,
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= LLM_TRIES; attempt++) {
     try {
-      const text = await deps.llm.generateJson({
-        system: DIAGRAM_SYSTEM_PROMPT,
-        prompt: `Topic of the diagram:\n${prompt}`,
-        schema: DIAGRAM_JSON_SCHEMA,
-      });
-      const diagram = parseDiagram(text);
-      if (diagram) return diagram;
-      console.warn(`The LLM returned an unusable diagram (try ${attempt}): ${text.slice(0, 200)}`);
-      lastError = new PermanentError(UNUSABLE);
+      const text = await deps.llm.generateJson(request);
+      const result = parse(text);
+      if (result) return result;
+      console.warn(`The LLM returned an unusable answer (try ${attempt}): ${text.slice(0, 200)}`);
+      lastError = new PermanentError(unusable);
     } catch (error) {
       if (!(error instanceof RetryableError)) throw error;
       console.warn(`LLM call failed (try ${attempt}): ${error.message}`);
@@ -152,7 +214,7 @@ async function callSync<T>(deps: WorkerDeps, method: string, path: string, body?
   if (response.status >= 500) throw new RetryableError(`Sync server answered ${response.status}`);
   if (!response.ok) {
     console.error(`Sync server refused ${method} ${path}: ${response.status} ${await response.text()}`);
-    throw new PermanentError("The diagram could not be placed on the board.");
+    throw new PermanentError("The AI's result could not be placed on the board.");
   }
   return (await response.json()) as T;
 }

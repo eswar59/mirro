@@ -170,9 +170,15 @@ button[aria-pressed="true"] {
 .side-panel h3 {
   margin-top: 16px;
 }
-.side-panel form {
+.side-panel form,
+.ai-section {
   display: grid;
   gap: 8px;
+}
+.side-panel form h3,
+.ai-section h3,
+.ai-section p {
+  margin-bottom: 0;
 }
 .side-panel textarea {
   min-height: 70px;

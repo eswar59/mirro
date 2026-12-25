@@ -1,4 +1,4 @@
-import type { Db } from "@mirro/db";
+import { type Db, getJob } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
 import { type BoardObject, getObject } from "@mirro/shared";
 import { startSyncServer } from "@mirro/sync/server";
@@ -202,5 +202,26 @@ describe("AI diagram jobs", () => {
     const other = (await (await api.createEvalSession()).json()) as Session;
     expect((await readJob(job.job_id, other.viewer_token, other.board_id)).status).toBe(404);
     expect((await readJob("missing")).status).toBe(404);
+  });
+});
+
+describe("AI cluster jobs", () => {
+  const startCluster = (body: unknown, token: string | null = session.editor_token) =>
+    api.createClusterJob(request(token, "POST", body), session.board_id);
+
+  it("queues grouping for an editor, and the job says how many notes", async () => {
+    const response = await startCluster({ note_ids: ["a", "b", "c", "a"] });
+    expect(response.status).toBe(202);
+    const job = (await response.json()) as { job_id: string; kind: string };
+    expect(job).toMatchObject({ kind: "cluster", status: "queued" });
+    const row = await getJob(db, job.job_id);
+    expect(row).toMatchObject({ prompt: "Group 3 sticky notes", input: { noteIds: ["a", "b", "c"] } });
+  });
+
+  it("refuses viewers, and fewer than two different notes", async () => {
+    expect((await startCluster({ note_ids: ["a", "b"] }, session.viewer_token)).status).toBe(403);
+    expect((await startCluster({ note_ids: ["a"] })).status).toBe(400);
+    expect((await startCluster({ note_ids: ["a", "a"] })).status).toBe(400);
+    expect((await startCluster({ prompt: "x" })).status).toBe(400);
   });
 });

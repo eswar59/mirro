@@ -1,6 +1,6 @@
 "use client";
 
-import { type JobStatus, type ObjectType, can } from "@mirro/shared";
+import { type JobKind, type JobStatus, MIN_CLUSTER_NOTES, type ObjectType, can } from "@mirro/shared";
 import { BoardClient, type SyncState, indexedDbStore } from "@mirro/sync-client";
 import {
   type CSSProperties,
@@ -30,12 +30,21 @@ const CURSOR_COLORS = ["#e03131", "#2f9e44", "#1971c2", "#9c36b5", "#e8590c", "#
 const CURSOR_INTERVAL_MS = 40;
 const POLL_MS = 1000;
 const TITLE_ROOM = 60;
-const JOB_LABELS: Record<JobStatus, string> = {
-  queued: "Waiting for the AI…",
-  generating: "The AI is drawing…",
-  applying: "Placing the diagram…",
-  done: "Done. The diagram is on the board.",
-  failed: "Failed",
+/** The side panel (300 px) and its margins. */
+const PANEL_ROOM = 340;
+const JOB_LABELS: Record<JobKind, Record<Exclude<JobStatus, "failed">, string>> = {
+  diagram: {
+    queued: "Waiting for the AI…",
+    generating: "The AI is drawing…",
+    applying: "Placing the diagram…",
+    done: "Done. The diagram is on the board.",
+  },
+  cluster: {
+    queued: "Waiting for the AI…",
+    generating: "The AI is sorting the notes…",
+    applying: "Moving the notes into themes…",
+    done: "Done. The notes are grouped into themes.",
+  },
 };
 
 interface Session {
@@ -470,12 +479,13 @@ function useKeyboard(editor: BoardEditor): void {
 
 interface Job {
   job_id: string;
+  kind: JobKind;
   status: JobStatus;
   error: string | null;
   result: { bounds: Rect } | null;
 }
 
-/** Asks the AI for a diagram, follows the job, and lists what the AI has done here. */
+/** Starts AI jobs (a diagram, grouping notes), follows them, and lists what the AI has done here. */
 function AiPanel({
   boardId,
   token,
@@ -491,14 +501,14 @@ function AiPanel({
   const [job, setJob] = useState<Job | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const running = job !== null && job.status !== "done" && job.status !== "failed";
+  const notes = editor.selection.filter((o) => o.type === "sticky");
 
-  async function generate(e: FormEvent) {
-    e.preventDefault();
+  async function start(kind: JobKind, input: object) {
     setProblem(null);
-    const response = await fetch(`/api/boards/${boardId}/ai/diagram`, {
+    const response = await fetch(`/api/boards/${boardId}/ai/${kind}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify(input),
     }).catch(() => null);
     const body = (await response?.json().catch(() => null)) as (Job & { error?: string }) | null;
     if (!response?.ok || !body) {
@@ -524,7 +534,9 @@ function AiPanel({
       if (next.status === "done" && next.result) {
         // Extra room above for the frame's title and the toolbar.
         const { x, y, w, h } = next.result.bounds;
-        editor.showArea({ x, y: y - TITLE_ROOM, w, h: h + TITLE_ROOM }, window.innerWidth, window.innerHeight);
+        // The panel covers the right side: show the result in the space left of it.
+        const width = Math.max(320, window.innerWidth - PANEL_ROOM);
+        editor.showArea({ x, y: y - TITLE_ROOM, w, h: h + TITLE_ROOM }, width, window.innerHeight);
       }
     }, POLL_MS);
     return () => {
@@ -533,17 +545,24 @@ function AiPanel({
     };
   }, [job, boardId, token, editor]);
 
-  const status = problem ?? (job && (job.status === "failed" ? `Failed: ${job.error}` : JOB_LABELS[job.status]));
+  const status =
+    problem ?? (job && (job.status === "failed" ? `Failed: ${job.error}` : JOB_LABELS[job.kind][job.status]));
   return (
     <aside className="side-panel" aria-label="AI">
       <div className="panel-header">
-        <h2>AI diagram</h2>
+        <h2>AI</h2>
         <button type="button" aria-label="Close the AI panel" onClick={onClose}>
           ×
         </button>
       </div>
       {editor.canEdit && (
-        <form onSubmit={generate}>
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            void start("diagram", { prompt });
+          }}
+        >
+          <h3>Diagram from a description</h3>
           <textarea
             aria-label="Describe a diagram"
             placeholder="For example: the architecture of a URL shortener"
@@ -555,6 +574,24 @@ function AiPanel({
             Generate
           </button>
         </form>
+      )}
+      {editor.canEdit && (
+        <section className="ai-section">
+          <h3>Group sticky notes</h3>
+          {notes.length >= MIN_CLUSTER_NOTES ? (
+            <p className="muted">{notes.length} sticky notes selected.</p>
+          ) : (
+            <p className="muted">Select two or more sticky notes on the board: drag a box around them, or Shift+click.</p>
+          )}
+          <button
+            type="button"
+            className="primary"
+            disabled={running || notes.length < MIN_CLUSTER_NOTES}
+            onClick={() => void start("cluster", { note_ids: notes.map((n) => n.id) })}
+          >
+            Group into themes
+          </button>
+        </section>
       )}
       {status && (
         <p className="ai-status" aria-live="polite">

@@ -40,3 +40,43 @@ test("the AI draws a diagram for two people, and one click undoes it for both", 
     await expect(page.getByText("· undone")).toBeVisible();
   }
 });
+
+test("the AI groups selected sticky notes into themes, and undo puts them back", async ({ browser, request }) => {
+  test.skip(!process.env.GEMINI_API_KEY, "needs GEMINI_API_KEY in .env");
+  test.setTimeout(150_000);
+  const session = (await (await request.post("/api/eval/session")).json()) as Session;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const texts = ["Apple", "Banana", "Mango", "Bus", "Train", "Bicycle"];
+  for (const [i, text] of texts.entries()) {
+    const data = { type: "sticky", text, x: 100 + (i % 3) * 200, y: 100 + Math.floor(i / 3) * 200 };
+    expect((await request.post(`/api/boards/${session.board_id}/objects`, { headers, data })).ok()).toBe(true);
+  }
+  type Item = { id: string; type: string; x: number; y: number; w: number; h: number; text: string };
+  const list = async () =>
+    ((await (await request.get(`/api/boards/${session.board_id}/objects`, { headers })).json()) as { objects: Item[] })
+      .objects;
+  const before = await list();
+
+  const ana = await open(browser, session, "owner");
+  await ana.keyboard.press("Control+A");
+  await ana.getByRole("button", { name: "AI", exact: true }).click();
+  await expect(ana.getByText("6 sticky notes selected.")).toBeVisible();
+  await ana.getByRole("button", { name: "Group into themes" }).click();
+  await expect(ana.getByText("Done. The notes are grouped into themes.")).toBeVisible({ timeout: 120_000 });
+
+  const after = await list();
+  const frames = after.filter((o) => o.type === "frame");
+  expect(frames.length).toBeGreaterThanOrEqual(2);
+  for (const note of after.filter((o) => o.type === "sticky")) {
+    const homes = frames.filter(
+      (f) => note.x >= f.x && note.y >= f.y && note.x + note.w <= f.x + f.w && note.y + note.h <= f.y + f.h,
+    );
+    expect(homes, note.text).toHaveLength(1);
+  }
+  await ana.screenshot({ path: test.info().outputPath("clusters.png") });
+
+  await ana.getByRole("button", { name: "Undo AI edit" }).click();
+  await expect.poll(async () => (await list()).filter((o) => o.type === "frame").length).toBe(0);
+  const back = await list();
+  for (const note of before) expect(back.find((o) => o.id === note.id)).toMatchObject({ x: note.x, y: note.y });
+});

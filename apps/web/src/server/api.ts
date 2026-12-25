@@ -1,6 +1,6 @@
 import { type Access, AccessError, bearerToken, requireAccess, signToken } from "@mirro/auth";
 import { type AiJob, type Db, countActiveJobs, createEvalBoard, enqueueJob, getJob } from "@mirro/db";
-import { type Permission, diagramRequestSchema } from "@mirro/shared";
+import { type Permission, clusterRequestSchema, diagramRequestSchema } from "@mirro/shared";
 import { problem } from "./http";
 
 export interface ApiDeps {
@@ -106,6 +106,26 @@ export function createApi(deps: ApiDeps) {
         userId: access.userId,
         kind: "diagram",
         prompt: input.data.prompt,
+      });
+      return Response.json(publicJob(job), { status: 202 });
+    },
+
+    /** Queues sorting the given sticky notes into themes. The worker checks which still exist. */
+    async createClusterJob(request: Request, boardId: string): Promise<Response> {
+      const access = await authorize(request, boardId, "edit");
+      if (access instanceof Response) return access;
+      const input = clusterRequestSchema.safeParse(await request.json().catch(() => null));
+      if (!input.success) return problem(400, "Send { note_ids } with 2 to 100 sticky note ids");
+      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
+        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
+      }
+      const noteIds = input.data.note_ids;
+      const job = await enqueueJob(deps.db, {
+        boardId,
+        userId: access.userId,
+        kind: "cluster",
+        prompt: `Group ${noteIds.length} sticky notes`,
+        input: { noteIds },
       });
       return Response.json(publicJob(job), { status: 202 });
     },

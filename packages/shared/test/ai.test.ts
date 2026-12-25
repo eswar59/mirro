@@ -3,8 +3,11 @@ import * as Y from "yjs";
 import {
   type AiRunInput,
   InvalidObjectError,
+  aiRunsOf,
   applyAiRun,
+  clusterRequestSchema,
   createObject,
+  deleteObject,
   diagramSchema,
   getObject,
   listAiRuns,
@@ -39,6 +42,7 @@ describe("AI runs", () => {
 
     expect(applyAiRun(doc, run)).toEqual({
       created: ["run1-f", "run1-n0", "run1-n1", "run1-e0"],
+      moved: [],
       alreadyApplied: false,
     });
     expect(updates).toHaveLength(1);
@@ -103,5 +107,92 @@ describe("diagram from the LLM", () => {
   it("refuses a diagram without nodes", () => {
     expect(diagramSchema.safeParse({ nodes: [], edges: [] }).success).toBe(false);
     expect(diagramSchema.safeParse({ boxes: [] }).success).toBe(false);
+  });
+});
+
+describe("runs that move notes (clustering)", () => {
+  const frame = { id: "c1-f0", type: "frame", x: 1000, y: 0, w: 400, h: 300, text: "Ideas" };
+
+  function board() {
+    const doc = new Y.Doc();
+    const a = createObject(doc, { type: "sticky", x: 0, y: 0, text: "a" });
+    const b = createObject(doc, { type: "sticky", x: 200, y: 0, text: "b" });
+    return { doc, a, b };
+  }
+  const cluster = (moves: { id: string; x: number; y: number }[]): AiRunInput => ({
+    runId: "c1",
+    kind: "cluster",
+    prompt: "Group 2 sticky notes",
+    by: "Ana",
+    objects: [frame],
+    moves,
+  });
+
+  it("creates the frames and moves the notes in one update, remembering where they were", () => {
+    const { doc, a, b } = board();
+    let updates = 0;
+    doc.on("update", () => updates++);
+    const result = applyAiRun(doc, cluster([{ id: a, x: 1040, y: 40 }, { id: b, x: 1220, y: 40 }]));
+    expect(result).toEqual({ created: ["c1-f0"], moved: [a, b], alreadyApplied: false });
+    expect(updates).toBe(1);
+    expect(getObject(doc, a)).toMatchObject({ x: 1040, y: 40 });
+    expect(listAiRuns(doc)[0]?.moved).toEqual([
+      { id: a, from: { x: 0, y: 0 }, to: { x: 1040, y: 40 } },
+      { id: b, from: { x: 200, y: 0 }, to: { x: 1220, y: 40 } },
+    ]);
+  });
+
+  it("skips a note that was deleted while the AI was working", () => {
+    const { doc, a, b } = board();
+    deleteObject(doc, b);
+    const result = applyAiRun(doc, cluster([{ id: a, x: 1040, y: 40 }, { id: b, x: 1220, y: 40 }]));
+    expect(result.moved).toEqual([a]);
+    expect(getObject(doc, b)).toBeUndefined();
+    expect(listObjects(doc)).toHaveLength(2);
+  });
+
+  it("moves nothing again when the same run is applied twice", () => {
+    const { doc, a } = board();
+    applyAiRun(doc, cluster([{ id: a, x: 1040, y: 40 }]));
+    updateObject(doc, a, { x: 5 });
+    expect(applyAiRun(doc, cluster([{ id: a, x: 1040, y: 40 }]))).toMatchObject({ alreadyApplied: true, moved: [a] });
+    expect(getObject(doc, a)?.x).toBe(5);
+  });
+
+  it("undo puts notes back, except one that someone has moved since", () => {
+    const [ana, ben] = [new Y.Doc(), new Y.Doc()];
+    const a = createObject(ana, { type: "sticky", x: 0, y: 0 });
+    const b = createObject(ana, { type: "sticky", x: 200, y: 0 });
+    applyAiRun(ana, cluster([{ id: a, x: 1040, y: 40 }, { id: b, x: 1220, y: 40 }]));
+    sync(ana, ben);
+    updateObject(ben, b, { x: 1300, y: 90 });
+    sync(ana, ben);
+
+    expect(undoAiRun(ana, "c1")).toBe(true);
+    sync(ana, ben);
+    for (const doc of [ana, ben]) {
+      expect(getObject(doc, "c1-f0")).toBeUndefined();
+      expect(getObject(doc, a)).toMatchObject({ x: 0, y: 0 });
+      expect(getObject(doc, b)).toMatchObject({ x: 1300, y: 90 });
+    }
+  });
+
+  it("reads runs recorded before moves existed, and ignores malformed moves", () => {
+    const doc = new Y.Doc();
+    applyAiRun(doc, run);
+    const record = aiRunsOf(doc).get("run1")!;
+    expect(listAiRuns(doc)[0]?.moved).toEqual([]);
+    record.set("moved", [{ id: "x" }, "junk", { id: "y", from: { x: 1, y: 2 }, to: { x: 3, y: 4 } }]);
+    expect(listAiRuns(doc)[0]?.moved).toEqual([{ id: "y", from: { x: 1, y: 2 }, to: { x: 3, y: 4 } }]);
+  });
+});
+
+describe("cluster request", () => {
+  it("needs two different note ids, at most 100", () => {
+    expect(clusterRequestSchema.safeParse({ note_ids: ["a", "b"] }).success).toBe(true);
+    expect(clusterRequestSchema.safeParse({ note_ids: ["a"] }).success).toBe(false);
+    expect(clusterRequestSchema.safeParse({ note_ids: ["a", "a"] }).success).toBe(false);
+    expect(clusterRequestSchema.safeParse({ note_ids: Array.from({ length: 101 }, (_, i) => `n${i}`) }).success).toBe(false);
+    expect(clusterRequestSchema.parse({ note_ids: ["a", "b", "a"] }).note_ids).toEqual(["a", "b"]);
   });
 });

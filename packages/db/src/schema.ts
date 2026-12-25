@@ -106,6 +106,11 @@ export const boardSnapshots = pgTable("board_snapshots", {
 
 export const jobStatusEnum = pgEnum("job_status", JOB_STATUSES);
 
+/** What a job works on besides its prompt: the notes of a cluster job. */
+export interface JobInput {
+  noteIds?: string[];
+}
+
 export interface JobResult {
   objectIds: string[];
   bounds: { x: number; y: number; w: number; h: number };
@@ -124,6 +129,7 @@ export const aiJobs = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     kind: text("kind").$type<JobKind>().notNull(),
     prompt: text("prompt").notNull(),
+    input: jsonb("input").$type<JobInput>(),
     status: jobStatusEnum("status").notNull().default("queued"),
     /** How many times a worker has claimed it. */
     attempts: integer("attempts").notNull().default(0),
