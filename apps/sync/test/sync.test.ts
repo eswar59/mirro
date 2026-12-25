@@ -1,8 +1,8 @@
 import "fake-indexeddb/auto";
 import { signToken } from "@mirro/auth";
-import { type Db, createEvalBoard, schema } from "@mirro/db";
+import { type Db, createEvalBoard, getVersion, listVersions, saveVersion, schema } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
-import { type Role, createObject, getObject, listObjects, updateObject } from "@mirro/shared";
+import { type Role, createObject, deleteObject, getObject, listObjects, updateObject } from "@mirro/shared";
 import { BoardClient, type LocalStore, Message, encodeMessage, indexedDbStore } from "@mirro/sync-client";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -477,5 +477,87 @@ describe("comment signals", () => {
       });
     expect(await (await get(id)).json()).toMatchObject({ id, type: "sticky" });
     expect((await get("missing")).status).toBe(404);
+  });
+});
+
+describe("versions", () => {
+  const post = (path: string, body: object) =>
+    fetch(`http://localhost:${server.port}/internal/boards/${boardId}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${internalSecret}` },
+      body: JSON.stringify(body),
+    });
+  const texts = (client: BoardClient) =>
+    listObjects(client.doc)
+      .map((o) => o.text)
+      .sort();
+
+  it("keeps an automatic version of the board as it was before the first edit after a quiet spell", async () => {
+    await server.close();
+    server = await start({ autoVersionMs: 300 });
+    const ana = await online("editor");
+    createObject(ana.doc, { type: "sticky", text: "careful work" });
+    await until(() => ana.state.saved);
+    // The board had no version: the first edit made one of the board before it (empty, so none is kept).
+    expect(await listVersions(db, boardId)).toEqual([]);
+
+    createObject(ana.doc, { type: "sticky", text: "more" });
+    await until(async () => (await listVersions(db, boardId)).length === 1);
+    const [auto] = await listVersions(db, boardId);
+    expect(auto).toMatchObject({ kind: "auto", objectCount: 1 });
+
+    // A burst of edits right after makes no more versions; the next quiet spell does.
+    for (let i = 0; i < 5; i++) createObject(ana.doc, { type: "rect" });
+    await until(() => ana.state.saved);
+    expect(await listVersions(db, boardId)).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 350));
+    for (const o of listObjects(ana.doc)) deleteObject(ana.doc, o.id);
+    await until(async () => (await listVersions(db, boardId)).length === 2);
+    const latest = await getVersion(db, boardId, (await listVersions(db, boardId))[0]!.id);
+    // The version has the 7 objects from before the delete, not the empty board.
+    expect(latest!.objects).toHaveLength(7);
+  });
+
+  it("saves a named version of the live board", async () => {
+    const ana = await online("editor");
+    createObject(ana.doc, { type: "sticky", text: "a" });
+    await until(() => ana.state.saved);
+    const response = await post("/versions", { name: " Sprint 1 ", by: userIds.editor });
+    expect(response.status).toBe(201);
+    const { id } = (await response.json()) as { id: string };
+    expect(await getVersion(db, boardId, id)).toMatchObject({ kind: "named", name: "Sprint 1", objectCount: 1, createdBy: "Editor" });
+    expect((await post("/versions", { name: "", by: userIds.editor })).status).toBe(400);
+  });
+
+  it("restores for everyone online, who all converge, and the restore can be reversed", async () => {
+    const [ana, ben] = [await online("owner"), await online("editor")];
+    const keep = createObject(ana.doc, { type: "sticky", text: "keep" });
+    const lost = createObject(ana.doc, { type: "sticky", text: "will be deleted" });
+    await until(() => ana.state.saved && listObjects(ben.doc).length === 2);
+    const versionId = await saveVersion(db, { boardId, kind: "named", name: "good", objects: listObjects(ana.doc) });
+
+    deleteObject(ben.doc, lost);
+    updateObject(ben.doc, keep, { text: "keep, but changed" });
+    createObject(ana.doc, { type: "rect", text: "newer" });
+    await until(() => texts(ana).join() === texts(ben).join() && texts(ana).length === 2);
+    const before = texts(ana);
+
+    const response = await post(`/versions/${versionId}/restore`, { by: userIds.owner });
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as { created: number; updated: number; deleted: number; backup_id: string };
+    expect(result).toMatchObject({ created: 1, updated: 1, deleted: 1 });
+    for (const client of [ana, ben]) await until(() => texts(client).join() === "keep,will be deleted");
+    expect(getObject(ben.doc, lost)?.text).toBe("will be deleted");
+
+    const backup = await getVersion(db, boardId, result.backup_id);
+    expect(backup).toMatchObject({ kind: "backup", name: "Before restoring “good”", createdBy: "Owner" });
+    await post(`/versions/${result.backup_id}/restore`, { by: userIds.owner });
+    for (const client of [ana, ben]) await until(() => texts(client).join() === before.join());
+  });
+
+  it("refuses a version of another board", async () => {
+    const other = await createEvalBoard(db);
+    const id = await saveVersion(db, { boardId: other.boardId, kind: "named", name: "theirs", objects: [] });
+    expect((await post(`/versions/${id}/restore`, { by: userIds.owner })).status).toBe(404);
   });
 });

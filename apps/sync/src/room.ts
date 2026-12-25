@@ -1,10 +1,18 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { type Db, appendUpdate, compactBoard, loadBoard } from "@mirro/db";
+import { type Db, appendUpdate, compactBoard, latestVersionAt, loadBoard, saveVersion } from "@mirro/db";
+import { listObjects } from "@mirro/shared";
 import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 
 const SAVE_DELAY_MS = 50;
 const RETRY_DELAY_MS = 1_000;
+
+export interface RoomSettings {
+  /** Compact after this many saved rows. */
+  compactAfter: number;
+  /** An automatic version is kept at most this often, and only when the board changed. */
+  autoVersionMs: number;
+}
 
 /** One live board: the document in memory plus everything needed to save it. */
 export class Room {
@@ -21,25 +29,36 @@ export class Room {
   private nextSave: Promise<void> | null = null;
   private soon: Promise<void> | null = null;
   private destroyed = false;
+  private versionedAt: number;
+  private changedSinceVersion: boolean;
+  private versioning = false;
 
   private constructor(
     private readonly db: Db,
     readonly boardId: string,
     readonly doc: Y.Doc,
     private savedRows: number,
-    private readonly compactAfter: number,
+    private readonly settings: RoomSettings,
+    lastVersion: Date | null,
   ) {
     this.awareness = new Awareness(doc);
     this.awareness.setLocalState(null); // the server has no cursor
+    this.versionedAt = lastVersion?.getTime() ?? 0;
+    this.changedSinceVersion = lastVersion === null;
+    doc.on("beforeTransaction", this.beforeEdit);
     doc.on("update", (update: Uint8Array) => {
+      this.changedSinceVersion = true;
       this.unsaved.push(update);
       void this.saveSoon();
     });
   }
 
-  static async load(db: Db, boardId: string, compactAfter: number): Promise<Room> {
-    const { doc, pendingUpdates } = await loadBoard(db, boardId);
-    return new Room(db, boardId, doc, pendingUpdates, compactAfter);
+  static async load(db: Db, boardId: string, settings: RoomSettings): Promise<Room> {
+    const [{ doc, pendingUpdates }, lastVersion] = await Promise.all([
+      loadBoard(db, boardId),
+      latestVersionAt(db, boardId),
+    ]);
+    return new Room(db, boardId, doc, pendingUpdates, settings, lastVersion);
   }
 
   /**
@@ -73,6 +92,29 @@ export class Room {
     return this.soon;
   }
 
+  /**
+   * The first edit after a quiet spell: the board as it is just before that
+   * edit becomes an automatic version. So if the edit was a mistake (everything
+   * deleted), the version still has the work from before it.
+   */
+  private beforeEdit = (): void => {
+    if (!this.changedSinceVersion || this.versioning) return;
+    if (Date.now() - this.versionedAt < this.settings.autoVersionMs) return;
+    const objects = listObjects(this.doc);
+    if (objects.length === 0) return;
+    this.changedSinceVersion = false;
+    this.versionedAt = Date.now();
+    this.versioning = true;
+    saveVersion(this.db, { boardId: this.boardId, kind: "auto", objects })
+      .catch((error: unknown) => {
+        this.changedSinceVersion = true;
+        console.error(`Saving an automatic version of ${this.boardId} failed:`, error);
+      })
+      .finally(() => {
+        this.versioning = false;
+      });
+  };
+
   get hasUnsaved(): boolean {
     return this.writing || this.unsaved.length > 0;
   }
@@ -103,7 +145,7 @@ export class Room {
     } finally {
       this.writing = false;
     }
-    if (++this.savedRows >= this.compactAfter) {
+    if (++this.savedRows >= this.settings.compactAfter) {
       this.compact().catch((error) => console.error("Compaction failed:", error));
     }
   }

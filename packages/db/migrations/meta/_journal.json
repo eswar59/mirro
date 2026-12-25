@@ -36,6 +36,13 @@
       "when": 1798228718441,
       "tag": "0004_comments",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798230101351,
+      "tag": "0005_board_versions",
+      "breakpoints": true
     }
   ]
 }

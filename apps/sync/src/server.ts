@@ -23,6 +23,7 @@ export async function startSyncServer(options: SyncServerOptions) {
   const rooms = new Rooms(db, {
     unloadAfterMs: options.unloadAfterMs ?? 30_000,
     compactAfter: options.compactAfter ?? 200,
+    autoVersionMs: options.autoVersionMs ?? 10 * 60_000,
   });
   const connections = new Connections();
   const accessCheckMs = options.accessCheckMs ?? 60_000;

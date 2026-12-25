@@ -13,6 +13,9 @@ import {
 } from "react";
 import { CommentMarkers, CommentsPanel, type Inbox, InboxPanel, type Thread, useFetched } from "./Comments";
 import { BoardEditor, COLORS, type Tool } from "./editor";
+import { HistoryPanel, type Version, previewEditor, versionLabel } from "./History";
+import { send } from "../accounts/request";
+import { when } from "./format";
 import { SharePanel } from "./SharePanel";
 import { type Point, type Rect, toBoard, toScreen } from "./geometry";
 import { type Cursor, FONT_SIZE, LINE_HEIGHT, PADDING, render } from "./render";
@@ -152,7 +155,34 @@ function Workspace({
   const inbox = useFetched<Inbox>("/api/notifications", token, state.notificationsVersion);
   const unread = inbox.data?.unread ?? 0;
   const [focus, setFocus] = useState<string | null>(null);
-  useKeyboard(editor);
+  const [preview, setPreview] = useState<{ version: Version; editor: BoardEditor } | null>(null);
+  const [restored, setRestored] = useState<{ text: string; backupId?: string } | null>(null);
+  const [restores, setRestores] = useState(0);
+  // While previewing, the canvas and the keys work on the old version, which cannot be edited.
+  const shown = preview?.editor ?? editor;
+  useKeyboard(shown);
+  useEffect(() => () => preview?.editor.destroy(), [preview]);
+  const viewWidth = () => Math.max(320, window.innerWidth - PANEL_ROOM);
+
+  async function openPreview(version: Version) {
+    const result = await send<{ objects: unknown[] }>(`/api/boards/${boardId}/versions/${version.id}`, "GET", undefined, token);
+    if (!result.ok) return setRestored({ text: result.error });
+    setPreview({ version, editor: previewEditor(result.data.objects, viewWidth(), window.innerHeight) });
+  }
+
+  /** Restores a version for everyone. The server keeps the board as it was, so this can be undone. */
+  async function restore(versionId: string, done: string, undoable: boolean) {
+    const result = await send<{ backup_id: string }>(
+      `/api/boards/${boardId}/versions/${versionId}/restore`,
+      "POST",
+      {},
+      token,
+    );
+    if (!result.ok) return setRestored({ text: result.error });
+    setPreview(null);
+    setRestores((n) => n + 1);
+    setRestored({ text: done, backupId: undoable ? result.data.backup_id : undefined });
+  }
 
   /** Selects the object and moves the camera to it, in the space left of the panel. */
   const show = (objectId: string) => {
@@ -169,13 +199,33 @@ function Workspace({
 
   return (
     <div className="board">
-      <Canvas client={client} editor={editor} />
-      <CommentMarkers
-        threads={threads.data?.threads ?? []}
-        editor={editor}
-        onOpen={(thread) => openThread(thread.id, thread.object_id)}
-      />
-      <TextBox key={editor.editingId} editor={editor} />
+      <Canvas client={preview ? undefined : client} editor={shown} />
+      {!preview && (
+        <>
+          <CommentMarkers
+            threads={threads.data?.threads ?? []}
+            editor={editor}
+            onOpen={(thread) => openThread(thread.id, thread.object_id)}
+          />
+          <TextBox key={editor.editingId} editor={editor} />
+        </>
+      )}
+      {restored && (
+        <div className="notice" role="status">
+          <span>{restored.text}</span>
+          {restored.backupId && editor.canEdit && (
+            <button
+              type="button"
+              onClick={() => void restore(restored.backupId!, "The restore was undone.", false)}
+            >
+              Undo restore
+            </button>
+          )}
+          <button type="button" onClick={() => setRestored(null)}>
+            OK
+          </button>
+        </div>
+      )}
       {notice && (
         <div className="notice" role="alert">
           <span>{notice}</span>
@@ -184,57 +234,100 @@ function Workspace({
           </button>
         </div>
       )}
-      <div className="toolbar" role="toolbar" aria-label="Tools">
-        {TOOLS.map(({ tool, label, key }) => (
+      {preview ? (
+        <div className="toolbar preview-bar" role="toolbar" aria-label="Preview">
+          <span>
+            Previewing {versionLabel(preview.version)} · {when(preview.version.created_at)}
+          </span>
+          {editor.canEdit && (
+            <button
+              type="button"
+              className="primary"
+              onClick={() =>
+                void restore(
+                  preview.version.id,
+                  `Restored ${versionLabel(preview.version)}. Everyone on the board sees it now.`,
+                  true,
+                )
+              }
+            >
+              Restore this version
+            </button>
+          )}
+          <button type="button" onClick={() => setPreview(null)}>
+            Back to the live board
+          </button>
+        </div>
+      ) : (
+        <div className="toolbar" role="toolbar" aria-label="Tools">
+          {TOOLS.map(({ tool, label, key }) => (
+            <button
+              key={tool}
+              type="button"
+              title={`${label} (${key.toUpperCase()})`}
+              aria-pressed={editor.tool === tool}
+              disabled={!editor.canEdit && isShape(tool)}
+              onClick={() => editor.setTool(tool)}
+            >
+              {label}
+            </button>
+          ))}
+          <span className="divider" />
+          <button type="button" title="Undo (Ctrl+Z)" disabled={!editor.canEdit} onClick={() => editor.undo()}>
+            Undo
+          </button>
+          <button type="button" title="Redo (Ctrl+Y)" disabled={!editor.canEdit} onClick={() => editor.redo()}>
+            Redo
+          </button>
           <button
-            key={tool}
             type="button"
-            title={`${label} (${key.toUpperCase()})`}
-            aria-pressed={editor.tool === tool}
-            disabled={!editor.canEdit && isShape(tool)}
-            onClick={() => editor.setTool(tool)}
+            title="Delete (Del)"
+            disabled={!editor.canEdit || editor.selectedIds.size === 0}
+            onClick={() => editor.deleteSelected()}
           >
-            {label}
+            Delete
           </button>
-        ))}
-        <span className="divider" />
-        <button type="button" title="Undo (Ctrl+Z)" disabled={!editor.canEdit} onClick={() => editor.undo()}>
-          Undo
-        </button>
-        <button type="button" title="Redo (Ctrl+Y)" disabled={!editor.canEdit} onClick={() => editor.redo()}>
-          Redo
-        </button>
-        <button
-          type="button"
-          title="Delete (Del)"
-          disabled={!editor.canEdit || editor.selectedIds.size === 0}
-          onClick={() => editor.deleteSelected()}
-        >
-          Delete
-        </button>
-        <span className="divider" />
-        <button type="button" aria-pressed={panel === "ai"} onClick={() => toggle("ai")}>
-          AI
-        </button>
-        <button type="button" aria-pressed={panel === "comments"} onClick={() => toggle("comments")}>
-          Comments
-        </button>
-        <button
-          type="button"
-          aria-pressed={panel === "inbox"}
-          aria-label={unread > 0 ? `Inbox, ${unread} unread` : "Inbox"}
-          onClick={() => toggle("inbox")}
-        >
-          Inbox
-          {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
-        </button>
-        {canManage && (
-          <button type="button" aria-pressed={panel === "share"} onClick={() => toggle("share")}>
-            Share
+          <span className="divider" />
+          <button type="button" aria-pressed={panel === "ai"} onClick={() => toggle("ai")}>
+            AI
           </button>
-        )}
-      </div>
-      {editor.canEdit && editor.selectedIds.size > 0 && <SelectionBar editor={editor} />}
+          <button type="button" aria-pressed={panel === "comments"} onClick={() => toggle("comments")}>
+            Comments
+          </button>
+          <button
+            type="button"
+            aria-pressed={panel === "inbox"}
+            aria-label={unread > 0 ? `Inbox, ${unread} unread` : "Inbox"}
+            onClick={() => toggle("inbox")}
+          >
+            Inbox
+            {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+          </button>
+          <button type="button" aria-pressed={panel === "history"} onClick={() => toggle("history")}>
+            History
+          </button>
+          {canManage && (
+            <button type="button" aria-pressed={panel === "share"} onClick={() => toggle("share")}>
+              Share
+            </button>
+          )}
+        </div>
+      )}
+      {!preview && editor.canEdit && editor.selectedIds.size > 0 && <SelectionBar editor={editor} />}
+      {panel === "history" && (
+        <HistoryPanel
+          boardId={boardId}
+          token={token}
+          canEdit={editor.canEdit}
+          previewing={preview?.version.id ?? null}
+          refresh={restores}
+          onPreview={(version) => void openPreview(version)}
+          onClose={() => {
+            setPanel(null);
+            setPreview(null);
+          }}
+        />
+      )}
       {panel === "ai" && (
         <AiPanel boardId={boardId} token={token} editor={editor} onClose={() => setPanel(null)} />
       )}
@@ -273,7 +366,7 @@ function Workspace({
   );
 }
 
-type Panel = "ai" | "share" | "comments" | "inbox";
+type Panel = "ai" | "share" | "comments" | "inbox" | "history";
 
 const isShape = (tool: Tool): tool is ObjectType => tool !== "select" && tool !== "hand";
 
@@ -316,7 +409,8 @@ function statusText({ connection, saved, onDevice }: SyncState): string {
   return onDevice ? `${where} · Your changes are kept on this device` : `${where} · Keep this tab open to keep your changes`;
 }
 
-function Canvas({ client, editor }: Pick<Session, "client" | "editor">) {
+/** Without a client (a preview), there are no cursors to show or share. */
+function Canvas({ client, editor }: { client?: BoardClient; editor: BoardEditor }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const lastCursor = useRef(0);
 
@@ -334,7 +428,7 @@ function Canvas({ client, editor }: Pick<Session, "client" | "editor">) {
         const height = Math.round(clientHeight * ratio);
         if (canvas.width !== width) canvas.width = width;
         if (canvas.height !== height) canvas.height = height;
-        render(ctx, editor, otherCursors(client), clientWidth, clientHeight, ratio);
+        render(ctx, editor, client ? otherCursors(client) : [], clientWidth, clientHeight, ratio);
       });
     };
     // Added by hand because React's wheel listener cannot stop the page from zooming.
@@ -346,18 +440,19 @@ function Canvas({ client, editor }: Pick<Session, "client" | "editor">) {
     const resized = new ResizeObserver(redraw);
     resized.observe(canvas);
     const stop = editor.subscribe(redraw);
-    client.awareness.on("change", redraw);
+    client?.awareness.on("change", redraw);
     redraw();
     return () => {
       cancelAnimationFrame(frame);
       canvas.removeEventListener("wheel", onWheel);
       resized.disconnect();
       stop();
-      client.awareness.off("change", redraw);
+      client?.awareness.off("change", redraw);
     };
   }, [client, editor]);
 
   const shareCursor = (screen: Point | null) => {
+    if (!client) return;
     const now = performance.now();
     if (screen && now - lastCursor.current < CURSOR_INTERVAL_MS) return;
     lastCursor.current = now;

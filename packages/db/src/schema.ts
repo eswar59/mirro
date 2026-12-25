@@ -1,4 +1,4 @@
-import { JOB_STATUSES, type JobKind, NOTIFICATION_KINDS, ROLES } from "@mirro/shared";
+import { JOB_STATUSES, type JobKind, NOTIFICATION_KINDS, ROLES, VERSION_KINDS } from "@mirro/shared";
 import {
   bigserial,
   customType,
@@ -219,4 +219,27 @@ export const notifications = pgTable(
     readAt: timestamp("read_at", { withTimezone: true }),
   },
   (t) => [unique().on(t.userId, t.commentId), index().on(t.userId, t.createdAt)],
+);
+
+export const versionKindEnum = pgEnum("version_kind", VERSION_KINDS);
+
+/** A copy of every object on a board at one moment, to look at or go back to. */
+export const boardVersions = pgTable(
+  "board_versions",
+  {
+    id: id(),
+    /** Order of creation. Two versions can share a timestamp; they never share this. */
+    seq: bigserial("seq", { mode: "number" }).notNull(),
+    boardId: text("board_id")
+      .notNull()
+      .references(() => boards.id, { onDelete: "cascade" }),
+    kind: versionKindEnum("kind").notNull(),
+    name: text("name"),
+    /** The objects as listObjects returned them. Only read when one version is opened. */
+    objects: jsonb("objects").$type<unknown[]>().notNull(),
+    objectCount: integer("object_count").notNull(),
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [index().on(t.boardId, t.seq)],
 );

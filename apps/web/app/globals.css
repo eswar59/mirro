@@ -443,3 +443,14 @@ aside[aria-label="Share"] li > span {
   color: #495057;
   overflow-wrap: anywhere;
 }
+.preview-bar {
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 14px;
+  border-color: #fcc419;
+  background: #fff9db;
+  font-size: 14px;
+}
+.side-panel li.current {
+  background: #edf2ff;
+}

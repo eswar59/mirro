@@ -1,5 +1,5 @@
 import type { Db } from "@mirro/db";
-import { Room } from "./room";
+import { Room, type RoomSettings } from "./room";
 
 interface Entry {
   room: Promise<Room>;
@@ -8,11 +8,9 @@ interface Entry {
   unloadTimer?: NodeJS.Timeout;
 }
 
-export interface RoomOptions {
+export interface RoomOptions extends RoomSettings {
   /** How long an empty board stays in memory. */
   unloadAfterMs: number;
-  /** Compact after this many saved rows. */
-  compactAfter: number;
 }
 
 /** Makes sure that each board has exactly one document in memory. */
@@ -29,7 +27,7 @@ export class Rooms {
     let entry = this.entries.get(boardId);
     if (!entry) {
       // Stored before the load finishes, so people joining together share it.
-      entry = { room: Room.load(this.db, boardId, this.options.compactAfter), users: 0 };
+      entry = { room: Room.load(this.db, boardId, this.options), users: 0 };
       this.entries.set(boardId, entry);
     }
     clearTimeout(entry.unloadTimer);

@@ -6,6 +6,7 @@ import { BoardClient } from "@mirro/sync-client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Api, MAX_ACTIVE_JOBS, createApi } from "../src/server/api";
 import { type CommentsApi, createCommentsApi } from "../src/server/comments";
+import { type VersionsApi, createVersionsApi } from "../src/server/versions";
 
 const authSecret = "a".repeat(32);
 const internalSecret = "i".repeat(32);
@@ -23,6 +24,7 @@ let closeDb: () => Promise<void>;
 let server: Awaited<ReturnType<typeof startSyncServer>>;
 let api: Api;
 let comments: CommentsApi;
+let versions: VersionsApi;
 let session: Session;
 
 const makeApi = (overrides = {}) =>
@@ -39,6 +41,13 @@ beforeAll(async () => {
   ({ db, close: closeDb } = await createTestDb());
   server = await startSyncServer({ db, authSecret, internalSecret, port: 0 });
   api = makeApi();
+  versions = createVersionsApi({
+    db,
+    authSecret,
+    internalSecret,
+    syncHttpUrl: `http://localhost:${server.port}`,
+    evalHooks: true,
+  });
   comments = createCommentsApi({
     db,
     authSecret,
@@ -373,5 +382,70 @@ describe("comments", () => {
     expect(reply.status).toBe(201);
     expect((await threads())[0]!.comments).toHaveLength(2);
     vi.restoreAllMocks();
+  });
+});
+
+describe("versions", () => {
+  type Version = { id: string; kind: string; name: string | null; object_count: number };
+  const json = async <T>(response: Response | Promise<Response>) => (await (await response).json()) as T;
+  const save = (name: string, token: string = session.editor_token) =>
+    versions.save(request(token, "POST", { name }), session.board_id);
+  const restore = (id: string, token: string = session.editor_token) =>
+    versions.restore(request(token, "POST", {}), session.board_id, id);
+  const listAll = async (token = session.viewer_token) =>
+    (await json<{ versions: Version[] }>(versions.list(request(token), session.board_id))).versions;
+  const texts = async () => (await list()).map((o) => o.text).sort();
+
+  it("lets anyone on the board see versions, and editors save named ones", async () => {
+    await newId({ ...sticky, text: "one" });
+    const response = await save("First draft");
+    expect(response.status).toBe(201);
+    const { id } = await json<{ id: string }>(response);
+    expect((await listAll()).find((v) => v.id === id)).toMatchObject({ kind: "named", name: "First draft", object_count: 1 });
+    const opened = await json<{ objects: { text: string }[] }>(versions.get(request(session.viewer_token), session.board_id, id));
+    expect(opened.objects.map((o) => o.text)).toEqual(["one"]);
+    expect((await save("nope", session.commenter_token)).status).toBe(403);
+    expect((await save("nope", session.viewer_token)).status).toBe(403);
+    expect((await save("   ")).status).toBe(400);
+    expect((await versions.get(request(session.viewer_token), session.board_id, "missing")).status).toBe(404);
+  });
+
+  it("only editors and owners can restore", async () => {
+    await newId({ ...sticky, text: "v1" });
+    const { id } = await json<{ id: string }>(save("v1"));
+    await newId({ ...sticky, text: "later" });
+    for (const token of [session.viewer_token, session.commenter_token]) {
+      expect((await restore(id, token)).status).toBe(403);
+    }
+    expect(await texts()).toEqual(["later", "v1"]);
+    expect((await restore(id, session.editor_token)).status).toBe(200);
+    expect(await texts()).toEqual(["v1"]);
+    await newId({ ...sticky, text: "again" });
+    expect((await restore(id, session.owner_token)).status).toBe(200);
+    expect(await texts()).toEqual(["v1"]);
+  });
+
+  it("restore brings back deleted objects, removes newer ones, and can be reversed", async () => {
+    const a = await newId({ ...sticky, text: "a" });
+    await newId({ ...sticky, text: "b" });
+    const { id } = await json<{ id: string }>(save("a and b"));
+    await patch(a, { text: "a, edited" });
+    await newId({ ...sticky, text: "c" });
+    const before = await texts();
+
+    const result = await json<{ created: number; updated: number; deleted: number; backup_id: string }>(restore(id));
+    expect(result).toMatchObject({ created: 0, updated: 1, deleted: 1 });
+    expect(await texts()).toEqual(["a", "b"]);
+    expect((await listAll())[0]).toMatchObject({ id: result.backup_id, kind: "backup", name: "Before restoring “a and b”" });
+
+    expect((await restore(result.backup_id)).status).toBe(200);
+    expect(await texts()).toEqual(before);
+  });
+
+  it("refuses a version that belongs to another board", async () => {
+    const other = (await (await api.createEvalSession()).json()) as Session;
+    const theirs = await json<{ id: string }>(versions.save(request(other.editor_token, "POST", { name: "x" }), other.board_id));
+    expect((await restore(theirs.id)).status).toBe(404);
+    expect((await versions.get(request(session.viewer_token), session.board_id, theirs.id)).status).toBe(404);
   });
 });

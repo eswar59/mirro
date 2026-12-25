@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { bearerToken } from "@mirro/auth";
-import type { Db } from "@mirro/db";
+import { type Db, getVersion, saveVersion } from "@mirro/db";
 import {
   InvalidObjectError,
   applyAiRun,
@@ -10,8 +10,10 @@ import {
   createObjectSchema,
   getObject,
   listObjects,
+  restoreObjects,
   updateObject,
   updateObjectSchema,
+  versionInputSchema,
 } from "@mirro/shared";
 import { sql } from "drizzle-orm";
 import { ZodError, z } from "zod";
@@ -20,6 +22,7 @@ import type { Rooms } from "./rooms";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const commentsChangedSchema = z.object({ notify: z.array(z.string().min(1)).max(1000).default([]) });
+const byUser = z.object({ by: z.string().min(1) });
 
 class HttpError extends Error {
   constructor(
@@ -71,6 +74,19 @@ async function route(req: IncomingMessage, { db, rooms, connections, internalSec
     const people = notify.reduce((sum, userId) => sum + connections.signalUser(userId, "notifications"), 0);
     return { status: 200, body: { board, people } };
   }
+  const named = /^\/internal\/boards\/([\w-]+)\/versions$/.exec(path);
+  if (named && req.method === "POST") {
+    const { name, by } = versionInputSchema.extend(byUser.shape).parse(await readJson(req));
+    return rooms.use(named[1]!, async (room) => {
+      const id = await saveVersion(db, { boardId: room.boardId, kind: "named", name, objects: listObjects(room.doc), createdBy: by });
+      return { status: 201, body: { id } };
+    });
+  }
+  const restore = /^\/internal\/boards\/([\w-]+)\/versions\/([\w-]+)\/restore$/.exec(path);
+  if (restore && req.method === "POST") {
+    const { by } = byUser.parse(await readJson(req));
+    return restoreVersion(db, rooms, restore[1]!, restore[2]!, by);
+  }
   const run = /^\/internal\/boards\/([\w-]+)\/ai-runs$/.exec(path);
   if (run && req.method === "POST") {
     const input = aiRunInputSchema.parse(await readJson(req));
@@ -116,6 +132,35 @@ async function route(req: IncomingMessage, { db, rooms, connections, internalSec
     });
   }
   throw new HttpError(405, "Method not allowed");
+}
+
+/**
+ * Makes the live board equal to the version, as one edit everyone online receives.
+ * The board as it was is saved first as a backup version, so the restore can be
+ * reversed by restoring that. If the backup cannot be saved, the board is put back.
+ */
+async function restoreVersion(db: Db, rooms: Rooms, boardId: string, versionId: string, by: string): Promise<Result> {
+  const version = await getVersion(db, boardId, versionId);
+  if (!version) throw new HttpError(404, "Version not found");
+  return rooms.use(boardId, async (room) => {
+    // No await between reading the board and changing it, so no edit can slip in between.
+    const before = listObjects(room.doc);
+    const result = restoreObjects(room.doc, version.objects);
+    let backupId: string;
+    try {
+      backupId = await saveVersion(db, { boardId, kind: "backup", name: backupName(version), objects: before, createdBy: by });
+    } catch (error) {
+      restoreObjects(room.doc, before);
+      throw error;
+    }
+    await room.save();
+    return { status: 200, body: { ...result, backup_id: backupId } };
+  });
+}
+
+function backupName(version: { name: string | null; createdAt: Date }): string {
+  const when = `${version.createdAt.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  return version.name ? `Before restoring “${version.name}”` : `Before restoring the version from ${when}`;
 }
 
 async function health(db: Db): Promise<Result> {

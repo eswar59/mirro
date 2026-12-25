@@ -4,6 +4,7 @@ import { MAX_COMMENT_LENGTH, type BoardObject, type NotificationKind, type Role 
 import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from "react";
 import { send } from "../accounts/request";
 import type { BoardEditor } from "./editor";
+import { when } from "./format";
 import { toScreen } from "./geometry";
 
 export interface Comment {
@@ -86,12 +87,6 @@ export function objectLabel(object: BoardObject | undefined): string {
   const text = object.text.trim().replace(/\s+/g, " ");
   if (!text) return `a ${TYPE_NAMES[object.type]}`;
   return text.length > 40 ? `“${text.slice(0, 39)}…”` : `“${text}”`;
-}
-
-function when(iso: string): string {
-  const date = new Date(iso);
-  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return date.toDateString() === new Date().toDateString() ? time : `${date.toLocaleDateString()} ${time}`;
 }
 
 /** The text with each "@Name" of a mentioned person marked. */
