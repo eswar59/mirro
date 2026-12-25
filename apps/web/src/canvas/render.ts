@@ -3,8 +3,10 @@ import { type BoardEditor, DEFAULTS } from "./editor";
 import {
   HANDLES,
   type Line,
+  type Lookup,
   type Point,
   type Rect,
+  arrowHead,
   boundsOf,
   connectorLine,
   handlePosition,
@@ -16,13 +18,24 @@ import { wrapText } from "./text";
 export const FONT_SIZE = 16;
 export const LINE_HEIGHT = 20;
 export const PADDING = 10;
-const FONT = `${FONT_SIZE}px system-ui, sans-serif`;
+export const FONT_FAMILY = "system-ui, sans-serif";
+export const FONT = `${FONT_SIZE}px ${FONT_FAMILY}`;
 const ACCENT = "#4263eb";
-const INK = "#212529";
+export const INK = "#212529";
+export const FRAME_INK = "#495057";
+export const BACKGROUND = "#f8f9fa";
 /** Below this zoom, text is too small to read, so it is not drawn. */
 const TEXT_MIN_ZOOM = 0.25;
 /** Below this zoom, objects are drawn as plain shapes: no outlines, arrow heads or text. */
 export const SIMPLE_ZOOM = 0.2;
+
+/** What drawing an object needs to know besides the object. */
+export interface Scene {
+  lookup: Lookup;
+  zoom: number;
+  /** The text being edited is shown by the text box instead. */
+  editingId: string | null;
+}
 
 export interface Cursor extends Point {
   id: number;
@@ -44,11 +57,9 @@ export function render(
   const { camera } = editor;
   const scale = camera.zoom * pixelRatio;
   ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-  ctx.fillStyle = "#f8f9fa";
+  ctx.fillStyle = BACKGROUND;
   ctx.fillRect(0, 0, width, height);
   ctx.setTransform(scale, 0, 0, scale, -camera.x * scale, -camera.y * scale);
-  ctx.font = FONT;
-  ctx.textBaseline = "top";
 
   // The margin leaves room for frame titles and arrow heads just off screen.
   const margin = 30;
@@ -58,9 +69,7 @@ export function render(
     w: width / camera.zoom + 2 * margin,
     h: height / camera.zoom + 2 * margin,
   };
-  const visible = editor.inArea(view);
-  if (camera.zoom < SIMPLE_ZOOM) drawSimple(ctx, visible, editor);
-  else for (const object of visible) drawObject(ctx, object, editor);
+  drawObjects(ctx, editor.inArea(view), { lookup: editor.lookup, zoom: camera.zoom, editingId: editor.editingId });
   drawDraft(ctx, editor);
   drawSelection(ctx, editor);
 
@@ -68,11 +77,19 @@ export function render(
   for (const cursor of cursors) drawCursor(ctx, cursor, toScreen(camera, cursor));
 }
 
-function drawObject(ctx: CanvasRenderingContext2D, object: BoardObject, editor: BoardEditor): void {
+/** `objects` back to front, on a context already set to board units. */
+export function drawObjects(ctx: CanvasRenderingContext2D, objects: readonly BoardObject[], scene: Scene): void {
+  ctx.font = FONT;
+  ctx.textBaseline = "top";
+  if (scene.zoom < SIMPLE_ZOOM) drawSimple(ctx, objects, scene);
+  else for (const object of objects) drawObject(ctx, object, scene);
+}
+
+function drawObject(ctx: CanvasRenderingContext2D, object: BoardObject, scene: Scene): void {
   const { x, y, w, h, type } = object;
   const color = object.color ?? DEFAULTS[type].color;
   if (type === "connector") {
-    drawArrow(ctx, connectorLine(object, editor.lookup), color);
+    drawArrow(ctx, connectorLine(object, scene.lookup), color);
     return;
   }
   ctx.lineWidth = 1.5;
@@ -88,17 +105,17 @@ function drawObject(ctx: CanvasRenderingContext2D, object: BoardObject, editor: 
     if (type !== "sticky") ctx.strokeRect(x, y, w, h);
   }
   // While a text is being edited, the text box on top shows it.
-  if (object.text && editor.editingId !== object.id && editor.camera.zoom >= TEXT_MIN_ZOOM) {
+  if (object.text && scene.editingId !== object.id && scene.zoom >= TEXT_MIN_ZOOM) {
     drawText(ctx, object, color);
   }
 }
 
-function drawSimple(ctx: CanvasRenderingContext2D, objects: readonly BoardObject[], editor: BoardEditor): void {
-  ctx.lineWidth = 2 / editor.camera.zoom;
+function drawSimple(ctx: CanvasRenderingContext2D, objects: readonly BoardObject[], scene: Scene): void {
+  ctx.lineWidth = 2 / scene.zoom;
   for (const object of objects) {
     const color = object.color ?? DEFAULTS[object.type].color;
     if (object.type === "connector") {
-      const { from, to } = connectorLine(object, editor.lookup);
+      const { from, to } = connectorLine(object, scene.lookup);
       ctx.strokeStyle = color;
       ctx.beginPath();
       ctx.moveTo(from.x, from.y);
@@ -117,13 +134,13 @@ function drawSimple(ctx: CanvasRenderingContext2D, objects: readonly BoardObject
 function drawText(ctx: CanvasRenderingContext2D, object: BoardObject, color: string): void {
   const { x, y, w, h, type, text } = object;
   if (type === "frame") {
-    ctx.fillStyle = "#495057";
+    ctx.fillStyle = FRAME_INK;
     ctx.fillText(text, x, y - LINE_HEIGHT - 2);
     return;
   }
   let lines = wrapped.get(object);
   if (!lines) {
-    lines = wrapText(text, Math.max(1, w - 2 * PADDING), (s) => ctx.measureText(s).width);
+    lines = wrapText(text, textWidth(object), (s) => ctx.measureText(s).width);
     wrapped.set(object, lines);
   }
   ctx.save();
@@ -131,27 +148,34 @@ function drawText(ctx: CanvasRenderingContext2D, object: BoardObject, color: str
   ctx.rect(x, y, w, h);
   ctx.clip();
   ctx.fillStyle = type === "text" ? color : INK;
-  const centered = type === "rect" || type === "ellipse";
+  const { centered, left, top } = textLayout(object, lines.length);
   ctx.textAlign = centered ? "center" : "left";
-  const left = centered ? x + w / 2 : x + PADDING;
-  const top = centered
-    ? Math.max(y + PADDING, y + (h - lines.length * LINE_HEIGHT) / 2)
-    : y + PADDING;
   lines.forEach((line, i) => ctx.fillText(line, left, top + i * LINE_HEIGHT));
   ctx.restore();
 }
 
-function drawArrow(ctx: CanvasRenderingContext2D, { from, to }: Line, color: string): void {
-  const angle = Math.atan2(to.y - from.y, to.x - from.x);
-  const head = 12;
+export const textWidth = (object: BoardObject): number => Math.max(1, object.w - 2 * PADDING);
+
+/** Where wrapped text starts. Shapes centre it; notes and text boxes start at the top left. */
+export function textLayout({ type, x, y, w, h }: BoardObject, lineCount: number) {
+  const centered = type === "rect" || type === "ellipse";
+  return {
+    centered,
+    left: centered ? x + w / 2 : x + PADDING,
+    top: centered ? Math.max(y + PADDING, y + (h - lineCount * LINE_HEIGHT) / 2) : y + PADDING,
+  };
+}
+
+function drawArrow(ctx: CanvasRenderingContext2D, line: Line, color: string): void {
+  const { from, to } = line;
   ctx.strokeStyle = color;
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(from.x, from.y);
   ctx.lineTo(to.x, to.y);
-  for (const side of [-0.45, 0.45]) {
+  for (const end of arrowHead(line)) {
     ctx.moveTo(to.x, to.y);
-    ctx.lineTo(to.x - head * Math.cos(angle + side), to.y - head * Math.sin(angle + side));
+    ctx.lineTo(end.x, end.y);
   }
   ctx.stroke();
 }

@@ -131,6 +131,16 @@ export function boundsOf(object: BoardObject, lookup: Lookup): Rect {
   return rectBetween(from, to);
 }
 
+/** The two short strokes of an arrow head at the `to` end. */
+export function arrowHead({ from, to }: Line, size = 12): [Point, Point] {
+  const angle = Math.atan2(to.y - from.y, to.x - from.x);
+  const end = (side: number): Point => ({
+    x: to.x - size * Math.cos(angle + side),
+    y: to.y - size * Math.sin(angle + side),
+  });
+  return [end(-0.45), end(0.45)];
+}
+
 export function distanceToLine(p: Point, { from, to }: Line): number {
   const dx = to.x - from.x;
   const dy = to.y - from.y;

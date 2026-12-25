@@ -16,9 +16,11 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   projects: [
-    { name: "main", testIgnore: /resilience\.spec\.ts/ },
+    { name: "main", testIgnore: /(resilience|performance)\.spec\.ts/ },
+    // Timed, and it sends 2,000 edits: alone, after the rest, so neither slows the other. Only it: --project perf --no-deps
+    { name: "perf", testMatch: /performance\.spec\.ts/, dependencies: ["main"] },
     // Crashes the sync server, so it runs alone, after the rest. To run only it: --project crash --no-deps
-    { name: "crash", testMatch: /resilience\.spec\.ts/, dependencies: ["main"] },
+    { name: "crash", testMatch: /resilience\.spec\.ts/, dependencies: ["perf"] },
   ],
   webServer: live
     ? undefined

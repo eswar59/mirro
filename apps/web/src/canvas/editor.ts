@@ -55,6 +55,8 @@ const CLICK_PIXELS = 4;
 const SHOW_MARGIN = 80;
 /** How far each paste or duplicate lands from the last one. */
 const PASTE_STEP = 20;
+/** Space between the board and an inserted template. */
+const TEMPLATE_GAP = 200;
 /** Undoing an AI run is not in anyone's Ctrl+Z history: it is its own action. */
 const AI_UNDO = "ai-undo";
 
@@ -368,6 +370,19 @@ export class BoardEditor {
     this.pastes = this.pastes.text === text ? { text, count: this.pastes.count + 1 } : { text, count: 1 };
     const step = this.pastes.count * PASTE_STEP;
     this.pasteObjects(clip, { x: step, y: step });
+  }
+
+  /** Adds the objects to the right of everything on the board, as one undo step. Returns where they went. */
+  insertTemplate(objects: readonly ClipObject[]): Rect | null {
+    if (!this.canEdit) return null;
+    const shapes = objects.filter((o) => o.type !== "connector");
+    const box = unionOf(shapes.map((o) => ({ x: o.x ?? 0, y: o.y ?? 0, w: o.w ?? 0, h: o.h ?? 0 })));
+    if (!box) return null;
+    const board = unionOf(this.ordered.map((o) => boundsOf(o, this.lookup)));
+    const at = board ? { x: board.x + board.w + TEMPLATE_GAP, y: board.y } : { x: 0, y: 0 };
+    const offset = { x: at.x - box.x, y: at.y - box.y };
+    this.pasteObjects(objects, offset);
+    return { ...box, x: at.x, y: at.y };
   }
 
   duplicate(): void {

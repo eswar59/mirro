@@ -21,6 +21,7 @@
     "e2e": "playwright test",
     "db:migrate": "npm run migrate -w @mirro/db",
     "e2e:crash": "playwright test --project crash --no-deps",
+    "e2e:perf": "playwright test --project perf --no-deps",
     "seed": "tsx scripts/seed.ts"
   },
   "devDependencies": {

@@ -13,12 +13,14 @@ import {
 } from "react";
 import { CommentMarkers, CommentsPanel, type Inbox, InboxPanel, type Thread, useFetched } from "./Comments";
 import { BoardEditor, COLORS, type Tool } from "./editor";
+import { type ExportFormat, download, exportBoard } from "./export";
 import { HistoryPanel, type Version, previewEditor, versionLabel } from "./History";
 import { send } from "../accounts/request";
 import { when } from "./format";
 import { SharePanel } from "./SharePanel";
 import { type Point, type Rect, toBoard, toScreen } from "./geometry";
 import { type Cursor, FONT_SIZE, LINE_HEIGHT, PADDING, render } from "./render";
+import { TEMPLATES, type TemplateName } from "./templates";
 
 const TOOLS: { tool: Tool; label: string; key: string }[] = [
   { tool: "select", label: "Select", key: "v" },
@@ -184,6 +186,19 @@ function Workspace({
     setRestored({ text: done, backupId: undoable ? result.data.backup_id : undefined });
   }
 
+  function insertTemplate(name: TemplateName) {
+    const area = editor.insertTemplate(TEMPLATES[name].objects);
+    if (area) editor.showArea({ ...area, y: area.y - TITLE_ROOM, h: area.h + TITLE_ROOM }, viewWidth(), window.innerHeight);
+  }
+
+  async function exportAs(format: ExportFormat) {
+    try {
+      download(await exportBoard(format, editor.ordered, editor.lookup), `mirro-board.${format}`);
+    } catch (error) {
+      setRestored({ text: `Export failed: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }
+
   /** Selects the object and moves the camera to it, in the space left of the panel. */
   const show = (objectId: string) => {
     const object = editor.lookup(objectId);
@@ -272,6 +287,14 @@ function Workspace({
               {label}
             </button>
           ))}
+          <Menu
+            label="Templates"
+            disabled={!editor.canEdit}
+            items={(Object.keys(TEMPLATES) as TemplateName[]).map((name) => ({
+              label: TEMPLATES[name].label,
+              onSelect: () => insertTemplate(name),
+            }))}
+          />
           <span className="divider" />
           <button type="button" title="Undo (Ctrl+Z)" disabled={!editor.canEdit} onClick={() => editor.undo()}>
             Undo
@@ -306,6 +329,14 @@ function Workspace({
           <button type="button" aria-pressed={panel === "history"} onClick={() => toggle("history")}>
             History
           </button>
+          <Menu
+            label="Export"
+            disabled={editor.ordered.length === 0}
+            items={(["png", "svg", "pdf"] as const).map((format) => ({
+              label: format.toUpperCase(),
+              onSelect: () => void exportAs(format),
+            }))}
+          />
           {canManage && (
             <button type="button" aria-pressed={panel === "share"} onClick={() => toggle("share")}>
               Share
@@ -367,6 +398,48 @@ function Workspace({
 }
 
 type Panel = "ai" | "share" | "comments" | "inbox" | "history";
+
+/** A toolbar button that opens a short list of choices. */
+function Menu({ label, items, disabled }: { label: string; items: { label: string; onSelect: () => void }[]; disabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: PointerEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, [open]);
+  return (
+    <div className="menu" ref={root}>
+      <button type="button" aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}>
+        {label}
+      </button>
+      {open && (
+        <div className="menu-list" role="menu" aria-label={label}>
+          {items.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                item.onSelect();
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const isShape = (tool: Tool): tool is ObjectType => tool !== "select" && tool !== "hand";
 
