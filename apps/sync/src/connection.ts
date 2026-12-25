@@ -145,7 +145,11 @@ function attach(socket: WebSocket, room: Room, access: Access, deps: Deps, onLea
     canEdit = can(now.role, "edit");
     send(socket, Message.Ready, JSON.stringify(current));
   };
-  const stopWatching = deps.connections.add(access.userId, { recheck });
+  const stopWatching = deps.connections.add(access.userId, {
+    boardId: room.boardId,
+    recheck,
+    signal: (change) => send(socket, Message.Changed, change),
+  });
   const accessTimer = setInterval(() => {
     recheck().catch((error) => console.error("Access check failed:", (error as Error).message));
   }, deps.accessCheckMs);

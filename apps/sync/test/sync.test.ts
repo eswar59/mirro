@@ -430,3 +430,52 @@ describe("role changes on open connections", () => {
     await until(() => ben.state.me?.role === "commenter");
   });
 });
+
+describe("comment signals", () => {
+  const changed = (board: string, notify?: string[]) =>
+    fetch(`http://localhost:${server.port}/internal/boards/${board}/comments-changed`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${internalSecret}` },
+      body: JSON.stringify(notify ? { notify } : {}),
+    });
+
+  it("tells everyone on the board to fetch comments, and mentioned people their notifications", async () => {
+    const [owner, viewer] = [await online("owner"), await online("viewer")];
+    // The editor has another board open: the notification still reaches them there.
+    const other = await createEvalBoard(db);
+    await db.insert(schema.workspaceMembers).values({
+      workspaceId: (await db.select().from(schema.boards).where(eq(schema.boards.id, other.boardId)))[0]!.workspaceId,
+      userId: userIds.editor,
+      role: "editor",
+    });
+    const elsewhere = openWith(await signToken(userIds.editor, authSecret), other.boardId);
+    await until(() => elsewhere.state.connection === "online");
+    const before = [owner, viewer, elsewhere].map((c) => ({ ...c.state }));
+
+    const response = await changed(boardId, [userIds.editor]);
+    expect(await response.json()).toEqual({ board: 2, people: 1 });
+    await until(() => owner.state.commentsVersion > before[0]!.commentsVersion);
+    await until(() => viewer.state.commentsVersion > before[1]!.commentsVersion);
+    await until(() => elsewhere.state.notificationsVersion > before[2]!.notificationsVersion);
+    expect(elsewhere.state.commentsVersion).toBe(before[2]!.commentsVersion);
+    expect(owner.state.notificationsVersion).toBe(before[0]!.notificationsVersion);
+  });
+
+  it("needs the internal secret", async () => {
+    const response = await fetch(`http://localhost:${server.port}/internal/boards/${boardId}/comments-changed`, {
+      method: "POST",
+      body: "{}",
+    });
+    expect(response.status).toBe(401);
+  });
+
+  it("answers whether an object is on the board", async () => {
+    const id = await server.rooms.use(boardId, async ({ doc }) => createObject(doc, { type: "sticky" }));
+    const get = (objectId: string) =>
+      fetch(`http://localhost:${server.port}/internal/boards/${boardId}/objects/${objectId}`, {
+        headers: { authorization: `Bearer ${internalSecret}` },
+      });
+    expect(await (await get(id)).json()).toMatchObject({ id, type: "sticky" });
+    expect((await get("missing")).status).toBe(404);
+  });
+});

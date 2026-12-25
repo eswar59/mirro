@@ -14,11 +14,12 @@ import {
   updateObjectSchema,
 } from "@mirro/shared";
 import { sql } from "drizzle-orm";
-import { ZodError } from "zod";
+import { ZodError, z } from "zod";
 import type { Connections } from "./connections";
 import type { Rooms } from "./rooms";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const commentsChangedSchema = z.object({ notify: z.array(z.string().min(1)).max(1000).default([]) });
 
 class HttpError extends Error {
   constructor(
@@ -63,6 +64,13 @@ async function route(req: IncomingMessage, { db, rooms, connections, internalSec
   if (user && req.method === "POST") {
     return { status: 200, body: { checked: await connections.recheckUser(user[1]!) } };
   }
+  const changed = /^\/internal\/boards\/([\w-]+)\/comments-changed$/.exec(path);
+  if (changed && req.method === "POST") {
+    const { notify } = commentsChangedSchema.parse(await readJson(req));
+    const board = connections.signalBoard(changed[1]!, "comments");
+    const people = notify.reduce((sum, userId) => sum + connections.signalUser(userId, "notifications"), 0);
+    return { status: 200, body: { board, people } };
+  }
   const run = /^\/internal\/boards\/([\w-]+)\/ai-runs$/.exec(path);
   if (run && req.method === "POST") {
     const input = aiRunInputSchema.parse(await readJson(req));
@@ -82,6 +90,13 @@ async function route(req: IncomingMessage, { db, rooms, connections, internalSec
       status: 200,
       body: { objects: listObjects(doc) },
     }));
+  }
+  if (req.method === "GET" && objectId) {
+    return rooms.use(boardId, async ({ doc }) => {
+      const object = getObject(doc, objectId);
+      if (!object) throw new HttpError(404, "Object not found");
+      return { status: 200, body: object };
+    });
   }
   if (req.method === "POST" && !objectId) {
     const input = createObjectSchema.parse(await readJson(req));

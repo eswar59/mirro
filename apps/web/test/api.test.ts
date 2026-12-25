@@ -5,6 +5,7 @@ import { startSyncServer } from "@mirro/sync/server";
 import { BoardClient } from "@mirro/sync-client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Api, MAX_ACTIVE_JOBS, createApi } from "../src/server/api";
+import { type CommentsApi, createCommentsApi } from "../src/server/comments";
 
 const authSecret = "a".repeat(32);
 const internalSecret = "i".repeat(32);
@@ -21,6 +22,7 @@ let db: Db;
 let closeDb: () => Promise<void>;
 let server: Awaited<ReturnType<typeof startSyncServer>>;
 let api: Api;
+let comments: CommentsApi;
 let session: Session;
 
 const makeApi = (overrides = {}) =>
@@ -37,6 +39,13 @@ beforeAll(async () => {
   ({ db, close: closeDb } = await createTestDb());
   server = await startSyncServer({ db, authSecret, internalSecret, port: 0 });
   api = makeApi();
+  comments = createCommentsApi({
+    db,
+    authSecret,
+    internalSecret,
+    syncHttpUrl: `http://localhost:${server.port}`,
+    evalHooks: true,
+  });
 });
 afterAll(async () => {
   await server.close();
@@ -242,5 +251,127 @@ describe("AI summary jobs", () => {
     expect((await startSummary(session.viewer_token)).status).toBe(403);
     expect((await startSummary(session.commenter_token)).status).toBe(403);
     expect((await startSummary(null)).status).toBe(401);
+  });
+});
+
+describe("comments", () => {
+  type Thread = { id: string; object_id: string; resolved_at: string | null; comments: { author: string; body: string; mentions: string[] }[] };
+  type Inbox = { unread: number; notifications: { id: string; kind: string; actor: string; excerpt: string; read: boolean }[] };
+  const json = async <T>(response: Response | Promise<Response>) => (await (await response).json()) as T;
+  const people = async () =>
+    Object.fromEntries(
+      (await json<{ people: { id: string; name: string }[] }>(comments.listPeople(request(session.viewer_token), session.board_id))).people.map(
+        (p) => [p.name, p.id],
+      ),
+    );
+  const post = (body: unknown, token: string | null = session.commenter_token) =>
+    comments.createThread(request(token, "POST", body), session.board_id);
+  const threads = async (token = session.viewer_token) =>
+    (await json<{ threads: Thread[] }>(comments.listThreads(request(token), session.board_id))).threads;
+  const inbox = (token: string) => json<Inbox>(comments.listNotifications(request(token)));
+
+  it("lists the people on the board, without emails", async () => {
+    const list = await json<{ people: object[] }>(comments.listPeople(request(session.viewer_token), session.board_id));
+    expect(list.people).toHaveLength(4);
+    expect(Object.keys(list.people[0]!).sort()).toEqual(["id", "name", "role"]);
+  });
+
+  it("a commenter can comment; a viewer cannot", async () => {
+    const id = await newId(sticky);
+    const response = await post({ object_id: id, body: "Too big?" });
+    expect(response.status).toBe(201);
+    expect(await threads()).toEqual([
+      expect.objectContaining({ object_id: id, comments: [expect.objectContaining({ author: "Commenter", body: "Too big?" })] }),
+    ]);
+    expect((await post({ object_id: id, body: "me too" }, session.viewer_token)).status).toBe(403);
+    expect((await post({ object_id: id, body: "me too" }, null)).status).toBe(401);
+    expect((await post({ object_id: id, body: "   " })).status).toBe(400);
+    expect((await post({ object_id: "not-on-board", body: "hm" })).status).toBe(404);
+    expect(await threads()).toHaveLength(1);
+  });
+
+  it("replies and resolving need comment rights too", async () => {
+    const { thread_id } = await json<{ thread_id: string }>(post({ object_id: await newId(sticky), body: "Q" }));
+    const replyAs = (token: string) =>
+      comments.reply(request(token, "POST", { body: "A" }), session.board_id, thread_id);
+    const resolveAs = (token: string, resolved = true, id = thread_id) =>
+      comments.resolve(request(token, "PATCH", { resolved }), session.board_id, id);
+    expect((await replyAs(session.viewer_token)).status).toBe(403);
+    expect((await resolveAs(session.viewer_token)).status).toBe(403);
+    expect((await replyAs(session.editor_token)).status).toBe(201);
+    expect((await resolveAs(session.commenter_token)).status).toBe(200);
+    expect((await threads())[0]!.resolved_at).not.toBeNull();
+    expect((await resolveAs(session.commenter_token, true, "no-such-thread")).status).toBe(404);
+  });
+
+  it("a mention notifies once, never yourself", async () => {
+    const ids = await people();
+    await post({ object_id: await newId(sticky), body: "@Editor and @Commenter", mentions: [ids.Editor, ids.Editor, ids.Commenter] });
+    const editor = await inbox(session.editor_token);
+    expect(editor.unread).toBe(1);
+    expect(editor.notifications).toEqual([
+      expect.objectContaining({ kind: "mention", actor: "Commenter", excerpt: "@Editor and @Commenter", read: false }),
+    ]);
+    expect((await inbox(session.commenter_token)).unread).toBe(0);
+  });
+
+  it("mentioning someone without access does nothing", async () => {
+    const other = (await (await api.createEvalSession()).json()) as Session;
+    const strangers = await json<{ people: { id: string }[] }>(comments.listPeople(request(other.viewer_token), other.board_id));
+    const stranger = strangers.people[0]!.id;
+    const response = await post({ object_id: await newId(sticky), body: "@Someone", mentions: [stranger] });
+    expect(response.status).toBe(201);
+    expect((await threads())[0]!.comments[0]!.mentions).toEqual([]);
+    for (const token of [other.owner_token, other.editor_token, other.commenter_token, other.viewer_token]) {
+      expect((await inbox(token)).unread).toBe(0);
+    }
+  });
+
+  it("marks notifications read, only your own", async () => {
+    const ids = await people();
+    for (const body of ["one", "two"]) await post({ object_id: await newId(sticky), body, mentions: [ids.Editor] });
+    const { notifications } = await inbox(session.editor_token);
+    const read = (token: string, body: unknown) => json<{ unread: number }>(comments.readNotifications(request(token, "POST", body)));
+    expect(await read(session.owner_token, { ids: [notifications[0]!.id] })).toEqual({ unread: 0 });
+    expect((await inbox(session.editor_token)).unread).toBe(2);
+    expect(await read(session.editor_token, { ids: [notifications[0]!.id] })).toEqual({ unread: 1 });
+    expect(await read(session.editor_token, { all: true })).toEqual({ unread: 0 });
+    expect((await comments.readNotifications(request(session.editor_token, "POST", {}))).status).toBe(400);
+    expect((await comments.listNotifications(request(null))).status).toBe(401);
+  });
+
+  it("reaches open boards live: everyone fetches comments, the mentioned person their inbox", async () => {
+    const ids = await people();
+    const open = (token: string) => {
+      const client = new BoardClient({ url: `ws://localhost:${server.port}`, boardId: session.board_id, token });
+      client.connect();
+      return client;
+    };
+    const [viewer, editor] = [open(session.viewer_token), open(session.editor_token)];
+    try {
+      await vi.waitFor(() => expect([viewer.state.connection, editor.state.connection]).toEqual(["online", "online"]));
+      const before = { viewer: { ...viewer.state }, editor: { ...editor.state } };
+      await post({ object_id: await newId(sticky), body: "@Editor look", mentions: [ids.Editor] });
+      await vi.waitFor(() => expect(viewer.state.commentsVersion).toBeGreaterThan(before.viewer.commentsVersion));
+      await vi.waitFor(() => expect(editor.state.notificationsVersion).toBeGreaterThan(before.editor.notificationsVersion));
+      expect(viewer.state.notificationsVersion).toBe(before.viewer.notificationsVersion);
+    } finally {
+      viewer.destroy();
+      editor.destroy();
+    }
+  });
+
+  it("still saves the comment when the sync server cannot be told", async () => {
+    const id = await newId(sticky);
+    const offline = createCommentsApi({ db, authSecret, internalSecret, syncHttpUrl: "http://localhost:1", evalHooks: true });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // Creating a thread checks the object first, so that needs the sync server; a reply does not.
+    expect((await offline.createThread(request(session.commenter_token, "POST", { object_id: id, body: "x" }), session.board_id)).status).toBe(503);
+    const { thread_id } = await json<{ thread_id: string }>(post({ object_id: id, body: "first" }));
+    const reply = await offline.reply(request(session.editor_token, "POST", { body: "second" }), session.board_id, thread_id);
+    expect(reply.status).toBe(201);
+    expect((await threads())[0]!.comments).toHaveLength(2);
+    vi.restoreAllMocks();
   });
 });

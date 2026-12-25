@@ -2,6 +2,7 @@ import { connect } from "@mirro/db";
 import { type Env, parseEnv } from "@mirro/shared/env";
 import { type AccountsApi, createAccountsApi } from "./accounts";
 import { type Api, type ApiDeps, createApi } from "./api";
+import { type CommentsApi, createCommentsApi } from "./comments";
 
 // Kept on globalThis because Next.js reloads modules during development, and
 // each reload would otherwise open another database pool.
@@ -10,6 +11,7 @@ const store = globalThis as typeof globalThis & {
   mirroDeps?: ApiDeps;
   mirroApi?: Api;
   mirroAccounts?: AccountsApi;
+  mirroComments?: CommentsApi;
 };
 
 /** Server only. Read on first use, so "next build" does not need any settings. */
@@ -40,6 +42,11 @@ export function api(): Api {
 export function accounts(): AccountsApi {
   store.mirroAccounts ??= createAccountsApi(deps());
   return store.mirroAccounts;
+}
+
+export function comments(): CommentsApi {
+  store.mirroComments ??= createCommentsApi(deps());
+  return store.mirroComments;
 }
 
 /** For server components that read the database directly. */

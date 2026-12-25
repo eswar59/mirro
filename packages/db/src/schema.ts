@@ -1,4 +1,4 @@
-import { JOB_STATUSES, type JobKind, ROLES } from "@mirro/shared";
+import { JOB_STATUSES, type JobKind, NOTIFICATION_KINDS, ROLES } from "@mirro/shared";
 import {
   bigserial,
   customType,
@@ -10,6 +10,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  unique,
 } from "drizzle-orm/pg-core";
 
 const bytes = customType<{ data: Uint8Array; driverData: Uint8Array }>({
@@ -162,4 +163,60 @@ export const shareLinks = pgTable(
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
   },
   (t) => [index().on(t.boardId)],
+);
+
+/** A conversation about one object on a board. */
+export const commentThreads = pgTable(
+  "comment_threads",
+  {
+    id: id(),
+    boardId: text("board_id")
+      .notNull()
+      .references(() => boards.id, { onDelete: "cascade" }),
+    /** Not a foreign key: objects live in the board document, and the thread outlives a deleted object. */
+    objectId: text("object_id").notNull(),
+    createdAt: createdAt(),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    resolvedBy: text("resolved_by").references(() => users.id, { onDelete: "set null" }),
+  },
+  (t) => [index().on(t.boardId)],
+);
+
+export const comments = pgTable(
+  "comments",
+  {
+    id: id(),
+    threadId: text("thread_id")
+      .notNull()
+      .references(() => commentThreads.id, { onDelete: "cascade" }),
+    authorId: text("author_id").references(() => users.id, { onDelete: "set null" }),
+    body: text("body").notNull(),
+    /** People mentioned who could open the board when the comment was written. */
+    mentions: jsonb("mentions").$type<string[]>().notNull().default([]),
+    createdAt: createdAt(),
+  },
+  (t) => [index().on(t.threadId, t.createdAt)],
+);
+
+export const notificationKindEnum = pgEnum("notification_kind", NOTIFICATION_KINDS);
+
+/** One per person per comment: the unique key is what makes a mention notify once. */
+export const notifications = pgTable(
+  "notifications",
+  {
+    id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    boardId: text("board_id")
+      .notNull()
+      .references(() => boards.id, { onDelete: "cascade" }),
+    commentId: text("comment_id")
+      .notNull()
+      .references(() => comments.id, { onDelete: "cascade" }),
+    kind: notificationKindEnum("kind").notNull(),
+    createdAt: createdAt(),
+    readAt: timestamp("read_at", { withTimezone: true }),
+  },
+  (t) => [unique().on(t.userId, t.commentId), index().on(t.userId, t.createdAt)],
 );

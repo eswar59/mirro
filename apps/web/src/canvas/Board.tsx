@@ -11,6 +11,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { CommentMarkers, CommentsPanel, type Inbox, InboxPanel, type Thread, useFetched } from "./Comments";
 import { BoardEditor, COLORS, type Tool } from "./editor";
 import { SharePanel } from "./SharePanel";
 import { type Point, type Rect, toBoard, toScreen } from "./geometry";
@@ -143,14 +144,37 @@ function Workspace({
 }: Session & { notice: string | null; onDismiss: () => void }) {
   useSyncExternalStore(editor.subscribe, () => editor.version, () => 0);
   const state = useSyncExternalStore(client.subscribe, () => client.state, () => client.state);
-  const [panel, setPanel] = useState<"ai" | "share" | null>(null);
-  const toggle = (name: "ai" | "share") => setPanel(panel === name ? null : name);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const toggle = (name: Panel) => setPanel(panel === name ? null : name);
   const canManage = state.me !== null && can(state.me.role, "manage");
+  const canComment = state.connection !== "denied" && state.me !== null && can(state.me.role, "comment");
+  const threads = useFetched<{ threads: Thread[] }>(`/api/boards/${boardId}/comments`, token, state.commentsVersion);
+  const inbox = useFetched<Inbox>("/api/notifications", token, state.notificationsVersion);
+  const unread = inbox.data?.unread ?? 0;
+  const [focus, setFocus] = useState<string | null>(null);
   useKeyboard(editor);
+
+  /** Selects the object and moves the camera to it, in the space left of the panel. */
+  const show = (objectId: string) => {
+    const object = editor.lookup(objectId);
+    if (!object) return;
+    editor.select([object.id]);
+    editor.showArea(object, Math.max(320, window.innerWidth - PANEL_ROOM), window.innerHeight);
+  };
+  const openThread = (threadId: string, objectId: string) => {
+    setFocus(threadId);
+    setPanel("comments");
+    show(objectId);
+  };
 
   return (
     <div className="board">
       <Canvas client={client} editor={editor} />
+      <CommentMarkers
+        threads={threads.data?.threads ?? []}
+        editor={editor}
+        onOpen={(thread) => openThread(thread.id, thread.object_id)}
+      />
       <TextBox key={editor.editingId} editor={editor} />
       {notice && (
         <div className="notice" role="alert">
@@ -192,6 +216,18 @@ function Workspace({
         <button type="button" aria-pressed={panel === "ai"} onClick={() => toggle("ai")}>
           AI
         </button>
+        <button type="button" aria-pressed={panel === "comments"} onClick={() => toggle("comments")}>
+          Comments
+        </button>
+        <button
+          type="button"
+          aria-pressed={panel === "inbox"}
+          aria-label={unread > 0 ? `Inbox, ${unread} unread` : "Inbox"}
+          onClick={() => toggle("inbox")}
+        >
+          Inbox
+          {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+        </button>
         {canManage && (
           <button type="button" aria-pressed={panel === "share"} onClick={() => toggle("share")}>
             Share
@@ -201,6 +237,30 @@ function Workspace({
       {editor.canEdit && editor.selectedIds.size > 0 && <SelectionBar editor={editor} />}
       {panel === "ai" && (
         <AiPanel boardId={boardId} token={token} editor={editor} onClose={() => setPanel(null)} />
+      )}
+      {panel === "comments" && (
+        <CommentsPanel
+          boardId={boardId}
+          token={token}
+          editor={editor}
+          threads={threads.data?.threads ?? []}
+          meId={state.me?.userId ?? null}
+          canComment={canComment}
+          focus={focus}
+          onShow={show}
+          onChanged={threads.reload}
+          onClose={() => setPanel(null)}
+        />
+      )}
+      {panel === "inbox" && (
+        <InboxPanel
+          boardId={boardId}
+          token={token}
+          inbox={inbox.data}
+          onOpen={(n) => openThread(n.thread_id, n.object_id)}
+          onChanged={inbox.reload}
+          onClose={() => setPanel(null)}
+        />
       )}
       {panel === "share" && canManage && (
         <SharePanel boardId={boardId} token={token} onClose={() => setPanel(null)} />
@@ -212,6 +272,8 @@ function Workspace({
     </div>
   );
 }
+
+type Panel = "ai" | "share" | "comments" | "inbox";
 
 const isShape = (tool: Tool): tool is ObjectType => tool !== "select" && tool !== "hand";
 

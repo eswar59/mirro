@@ -31,6 +31,10 @@ export interface SyncState {
    */
   refused: boolean;
   me: Identity | null;
+  /** Goes up when comments on this board may have changed: fetch them again. */
+  commentsVersion: number;
+  /** Goes up when this person may have new notifications. */
+  notificationsVersion: number;
 }
 
 interface Options {
@@ -56,7 +60,15 @@ const hasNetwork = () => globalThis.navigator?.onLine !== false;
 export class BoardClient {
   readonly doc: Y.Doc;
   readonly awareness: Awareness;
-  state: SyncState = { connection: "offline", saved: true, onDevice: false, refused: false, me: null };
+  state: SyncState = {
+    connection: "offline",
+    saved: true,
+    onDevice: false,
+    refused: false,
+    me: null,
+    commentsVersion: 0,
+    notificationsVersion: 0,
+  };
   /** Resolves once the copy on this device is in the doc. connect() waits for it. */
   readonly ready: Promise<void>;
 
@@ -157,7 +169,13 @@ export class BoardClient {
       case Message.Ready: {
         this.failures = 0;
         const me = JSON.parse(message.text()) as Identity;
-        this.setState({ connection: "online", me });
+        // Changes may have been missed while offline, so comments and notifications are fetched again too.
+        this.setState({
+          connection: "online",
+          me,
+          commentsVersion: this.state.commentsVersion + 1,
+          notificationsVersion: this.state.notificationsVersion + 1,
+        });
         // Edits from before, maybe made offline, that the server will now refuse.
         if (!can(me.role, "edit") && !this.state.saved) return this.refuse();
         this.send(Message.StateVector, Y.encodeStateVector(this.doc));
@@ -181,6 +199,12 @@ export class BoardClient {
       case Message.Refused:
         this.refuse();
         break;
+      case Message.Changed: {
+        const change = message.text();
+        if (change === "comments") this.setState({ commentsVersion: this.state.commentsVersion + 1 });
+        if (change === "notifications") this.setState({ notificationsVersion: this.state.notificationsVersion + 1 });
+        break;
+      }
     }
   }
 

@@ -17,7 +17,12 @@ export const Message = {
   Saved: 5,
   /** server -> client: an Update was not applied, because you cannot edit this board */
   Refused: 6,
+  /** server -> client: comments or notifications changed, so fetch them again */
+  Changed: 7,
 } as const;
+
+/** What a Changed message is about. */
+export type Change = "comments" | "notifications";
 
 /** Close codes that mean "do not retry". */
 export const CloseCode = { Unauthorized: 4401, Forbidden: 4403, NotFound: 4404 } as const;

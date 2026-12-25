@@ -340,3 +340,106 @@ aside[aria-label="Share"] li > span {
 .new-link small {
   grid-column: 1 / -1;
 }
+.badge {
+  display: inline-block;
+  min-width: 18px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: #e03131;
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+.comment-marker {
+  position: absolute;
+  top: -12px;
+  left: -12px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 2px solid #ffffff;
+  border-radius: 50% 50% 50% 0;
+  background: #4263eb;
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 20px;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 25%);
+}
+.comment-marker:hover:not(:disabled) {
+  background: #364fc7;
+}
+.check {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 12px 0 4px;
+  font-size: 13px;
+}
+.thread {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid #e9ecef;
+  border-radius: 8px;
+}
+.thread.focused {
+  border-color: #4263eb;
+  box-shadow: 0 0 0 2px #dbe4ff;
+}
+.thread.resolved {
+  background: #f8f9fa;
+}
+.thread-target {
+  justify-self: start;
+  padding: 0;
+  color: #364fc7;
+  font-size: 13px;
+  text-align: left;
+}
+.thread-target:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+.comment p {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mention {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: #dbe4ff;
+  color: #364fc7;
+}
+.side-panel .mention-list li {
+  padding: 0;
+  border: 0;
+}
+.side-panel .mention-list button {
+  width: 100%;
+  border: 0;
+  text-align: left;
+}
+.thread .resolve {
+  justify-self: start;
+  padding: 4px 8px;
+  border-color: #dee2e6;
+}
+.side-panel .inbox-item {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  text-align: left;
+}
+.side-panel li.unread .inbox-item {
+  background: #edf2ff;
+}
+.excerpt {
+  color: #495057;
+  overflow-wrap: anywhere;
+}
