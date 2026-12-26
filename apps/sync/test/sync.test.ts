@@ -174,6 +174,11 @@ describe("permissions", () => {
     ];
     await until(() => refused.every((c) => c.state.connection === "denied"));
     expect(server.rooms.size).toBe(0);
+    expect(refused.map((c) => c.state.deniedReason)).toEqual([
+      "You are not a member of this board",
+      "Board not found",
+      "Invalid or expired token",
+    ]);
   });
 });
 
@@ -309,6 +314,7 @@ describe("a copy on this device", () => {
     await until(() => ben.state.connection === "denied");
     await ben.flushed();
     expect((await deviceOf("editor").load()).updates).toEqual([]);
+    expect(ben.state.deniedReason).toBe("Your access to this board was removed");
   });
 });
 

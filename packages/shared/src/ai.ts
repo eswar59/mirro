@@ -16,6 +16,8 @@ export const JOB_PERMISSION: Record<JobKind, Permission> = {
   critique: "comment",
 };
 export const MAX_FOCUS_LENGTH = 500;
+/** Shown when the day's AI token budget (AI_DAILY_TOKEN_LIMIT) is used up. */
+export const DAILY_AI_LIMIT_REACHED = "The AI has reached its daily limit. Try again tomorrow.";
 
 export const MAX_PROMPT_LENGTH = 1000;
 export const MAX_NODES = 30;

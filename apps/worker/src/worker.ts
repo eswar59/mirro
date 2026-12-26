@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   type AiJob,
   type Db,
+  aiTokensToday,
   claimJob,
   failJob,
   finishCritique,
@@ -10,7 +11,7 @@ import {
   markApplying,
   retryJobLater,
 } from "@mirro/db";
-import { type BoardObject, JOB_PERMISSION, MIN_CLUSTER_NOTES, can } from "@mirro/shared";
+import { type BoardObject, DAILY_AI_LIMIT_REACHED, JOB_PERMISSION, MIN_CLUSTER_NOTES, can } from "@mirro/shared";
 import { CLUSTER_JSON_SCHEMA, CLUSTER_SYSTEM_PROMPT, clusterPrompt, layoutClusters, parseClusters } from "./cluster";
 import { CRITIQUE_JSON_SCHEMA, CRITIQUE_SYSTEM_PROMPT, commentBody, critiquePrompt, parseCritique } from "./critique";
 import { DIAGRAM_JSON_SCHEMA, DIAGRAM_SYSTEM_PROMPT, parseDiagram } from "./diagram";
@@ -29,6 +30,8 @@ export interface WorkerDeps {
   retryDelayMs?: number;
   /** The wait between calls to the LLM grows by this much per call. */
   llmRetryDelayMs?: number;
+  /** No LLM call once today's tokens reach this (AI_DAILY_TOKEN_LIMIT). */
+  dailyTokenLimit?: number;
 }
 
 export const MAX_CLAIMS = 3;
@@ -255,6 +258,10 @@ async function askLlm<T>(
 ): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= LLM_TRIES; attempt++) {
+    // Checked before every call: jobs queued before the limit was reached must not go over it.
+    if (deps.dailyTokenLimit !== undefined && (await aiTokensToday(deps.db)) >= deps.dailyTokenLimit) {
+      throw new PermanentError(DAILY_AI_LIMIT_REACHED);
+    }
     try {
       const text = await deps.llm.generateJson(request);
       const result = parse(text);

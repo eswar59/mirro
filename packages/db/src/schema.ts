@@ -1,7 +1,9 @@
 import { JOB_STATUSES, type JobKind, NOTIFICATION_KINDS, ROLES, VERSION_KINDS } from "@mirro/shared";
 import {
+  bigint,
   bigserial,
   customType,
+  date,
   index,
   integer,
   jsonb,
@@ -249,3 +251,18 @@ export const boardVersions = pgTable(
   },
   (t) => [index().on(t.boardId, t.seq)],
 );
+
+/** One counter per key ("login:email:ana@example.com"), reset when its window has passed. */
+export const rateLimits = pgTable("rate_limits", {
+  key: text("key").primaryKey(),
+  windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+  count: integer("count").notNull(),
+});
+
+/** Tokens the AI used per day (UTC), for the daily spending limit. */
+export const aiUsage = pgTable("ai_usage", {
+  day: date("day").primaryKey(),
+  inputTokens: bigint("input_tokens", { mode: "number" }).notNull().default(0),
+  outputTokens: bigint("output_tokens", { mode: "number" }).notNull().default(0),
+  calls: integer("calls").notNull().default(0),
+});

@@ -1,7 +1,7 @@
 import { signToken } from "@mirro/auth";
-import { type Db, claimJob, createEvalBoard, enqueueJob, finishCritique, getJob, listThreads, schema } from "@mirro/db";
+import { type Db, claimJob, createEvalBoard, enqueueJob, finishCritique, getJob, listThreads, recordAiUsage, schema } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
-import { type Role, createObject, deleteObject, getObject, listAiRuns, listObjects, undoAiRun } from "@mirro/shared";
+import { DAILY_AI_LIMIT_REACHED, type Role, createObject, deleteObject, getObject, listAiRuns, listObjects, undoAiRun } from "@mirro/shared";
 import { startSyncServer } from "@mirro/sync/server";
 import { BoardClient } from "@mirro/sync-client";
 import { eq, sql } from "drizzle-orm";
@@ -138,6 +138,20 @@ describe("AI worker", () => {
         error: "You can no longer edit this board.",
       });
     }
+  });
+
+  it("stops at the daily AI limit without calling the LLM, and goes on below it", async () => {
+    const llm = fakeLlm(diagram("A", "B"));
+    const spent = await enqueue();
+    await recordAiUsage(db, { inputTokens: 700, outputTokens: 300 });
+    await processNextJob(deps(llm, { dailyTokenLimit: 1_000 }));
+    expect(llm.calls).toBe(0);
+    expect(await getJob(db, spent.id)).toMatchObject({ status: "failed", attempts: 1, error: DAILY_AI_LIMIT_REACHED });
+
+    const room = await enqueue();
+    await processNextJob(deps(llm, { dailyTokenLimit: 1_001 }));
+    expect(llm.calls).toBe(1);
+    expect(await getJob(db, room.id)).toMatchObject({ status: "done" });
   });
 
   it("fails at once with a clear message when no API key is set", async () => {

@@ -61,7 +61,7 @@ afterAll(async () => {
   await closeDb();
 });
 beforeEach(async () => {
-  session = (await (await api.createEvalSession()).json()) as Session;
+  session = (await (await api.createEvalSession(request(null, "POST"))).json()) as Session;
 });
 
 function request(token: string | null, method = "GET", body?: unknown): Request {
@@ -95,7 +95,7 @@ describe("eval session", () => {
   });
 
   it("does not exist when the flag is off", async () => {
-    expect((await makeApi({ evalHooks: false }).createEvalSession()).status).toBe(404);
+    expect((await makeApi({ evalHooks: false }).createEvalSession(request(null, "POST"))).status).toBe(404);
   });
 });
 
@@ -127,7 +127,7 @@ describe("objects", () => {
 
   it("answers 401, 403, 404 and 400 in the right cases", async () => {
     const id = await newId(sticky);
-    const other = (await (await api.createEvalSession()).json()) as Session;
+    const other = (await (await api.createEvalSession(request(null, "POST"))).json()) as Session;
     expect((await create(sticky, null)).status).toBe(401);
     expect((await create(sticky, "forged")).status).toBe(401);
     expect((await create(sticky, other.owner_token)).status).toBe(403);
@@ -217,7 +217,7 @@ describe("AI diagram jobs", () => {
 
   it("hides jobs of other boards", async () => {
     const job = (await (await startJob({ prompt: "a shop" })).json()) as { job_id: string };
-    const other = (await (await api.createEvalSession()).json()) as Session;
+    const other = (await (await api.createEvalSession(request(null, "POST"))).json()) as Session;
     expect((await readJob(job.job_id, other.viewer_token, other.board_id)).status).toBe(404);
     expect((await readJob("missing")).status).toBe(404);
   });
@@ -372,7 +372,7 @@ describe("comments", () => {
   });
 
   it("mentioning someone without access does nothing", async () => {
-    const other = (await (await api.createEvalSession()).json()) as Session;
+    const other = (await (await api.createEvalSession(request(null, "POST"))).json()) as Session;
     const strangers = await json<{ people: { id: string }[] }>(comments.listPeople(request(other.viewer_token), other.board_id));
     const stranger = strangers.people[0]!.id;
     const response = await post({ object_id: await newId(sticky), body: "@Someone", mentions: [stranger] });
@@ -490,7 +490,7 @@ describe("versions", () => {
   });
 
   it("refuses a version that belongs to another board", async () => {
-    const other = (await (await api.createEvalSession()).json()) as Session;
+    const other = (await (await api.createEvalSession(request(null, "POST"))).json()) as Session;
     const theirs = await json<{ id: string }>(versions.save(request(other.editor_token, "POST", { name: "x" }), other.board_id));
     expect((await restore(theirs.id)).status).toBe(404);
     expect((await versions.get(request(session.viewer_token), session.board_id, theirs.id)).status).toBe(404);

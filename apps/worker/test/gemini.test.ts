@@ -61,4 +61,25 @@ describe("Gemini adapter", () => {
       RetryableError,
     );
   });
+
+  it("reports the tokens each answer was billed for, thinking included, even when blocked", async () => {
+    const usageMetadata = { promptTokenCount: 120, candidatesTokenCount: 30, thoughtsTokenCount: 50 };
+    const onUsage = vi.fn();
+    const answered = fakeFetch(200, { candidates: [{ content: { parts: [{ text: "{}" }] } }], usageMetadata });
+    await geminiLlm({ apiKey: "k", model: "m", fetch: answered, onUsage }).generateJson(request);
+    expect(onUsage).toHaveBeenCalledWith({ inputTokens: 120, outputTokens: 80 });
+
+    const blocked = fakeFetch(200, { promptFeedback: { blockReason: "SAFETY" }, usageMetadata: { promptTokenCount: 9 } });
+    await expect(geminiLlm({ apiKey: "k", model: "m", fetch: blocked, onUsage }).generateJson(request)).rejects.toThrow();
+    expect(onUsage).toHaveBeenLastCalledWith({ inputTokens: 9, outputTokens: 0 });
+
+    const failing = vi.fn(async () => {
+      throw new Error("database down");
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const ok = fakeFetch(200, { candidates: [{ content: { parts: [{ text: "{}" }] } }], usageMetadata });
+    expect(await geminiLlm({ apiKey: "k", model: "m", fetch: ok, onUsage: failing }).generateJson(request)).toBe("{}");
+    vi.restoreAllMocks();
+  });
 });

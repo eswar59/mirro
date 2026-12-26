@@ -10,9 +10,16 @@ export class PermanentError extends Error {}
 /** Might work on a later try (rate limit, timeout, server error). */
 export class RetryableError extends Error {}
 
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
 export interface GeminiOptions {
   apiKey: string;
   model: string;
+  /** Called after every answered call, with the tokens it was billed for. */
+  onUsage?: (usage: TokenUsage) => unknown;
   fetch?: typeof fetch;
   timeoutMs?: number;
 }
@@ -22,10 +29,11 @@ const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 interface GeminiResponse {
   candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] }; finishReason?: string }[];
   promptFeedback?: { blockReason?: string };
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
   error?: { message?: string };
 }
 
-export function geminiLlm({ apiKey, model, fetch = globalThis.fetch, timeoutMs = 45_000 }: GeminiOptions): Llm {
+export function geminiLlm({ apiKey, model, onUsage, fetch = globalThis.fetch, timeoutMs = 45_000 }: GeminiOptions): Llm {
   return {
     async generateJson({ system, prompt, schema }) {
       let response: Response;
@@ -59,6 +67,19 @@ export function geminiLlm({ apiKey, model, fetch = globalThis.fetch, timeoutMs =
             ? "The AI service rejected the request."
             : "The AI service is not set up correctly on this server.",
         );
+      }
+      // Billed even when the answer turns out unusable, so it counts toward the daily limit.
+      const usage = body.usageMetadata;
+      if (usage && onUsage) {
+        try {
+          await onUsage({
+            inputTokens: usage.promptTokenCount ?? 0,
+            // Thinking is billed as output.
+            outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),
+          });
+        } catch (error) {
+          console.error("Could not record AI usage:", error);
+        }
       }
       if (body.promptFeedback?.blockReason) {
         throw new PermanentError("The AI refused this request. Try describing it differently.");

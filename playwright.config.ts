@@ -6,6 +6,8 @@ const live = process.env.E2E_BASE_URL;
 export default defineConfig({
   testDir: "e2e",
   timeout: 45_000,
+  // The dev server stops to compile a page the first time it is opened, which can stall the other worker for seconds.
+  expect: { timeout: live ? 5_000 : 10_000 },
   fullyParallel: true,
   workers: 2,
   use: {

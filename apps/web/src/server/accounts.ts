@@ -44,6 +44,7 @@ import {
 } from "@mirro/shared";
 import type { ApiDeps } from "./api";
 import { problem, readBody } from "./http";
+import { LIMITS, checkLimits, clientIp } from "./limits";
 import { SESSION_COOKIE, clearedSessionCookie, readCookie, sessionCookie } from "./session";
 
 /** The token the board page hands to the browser for the WebSocket: shorter-lived than the cookie. */
@@ -58,6 +59,8 @@ interface SessionUser {
 /** Accounts, workspaces and sharing, as plain functions like createApi. */
 export function createAccountsApi(deps: ApiDeps) {
   const { db, authSecret } = deps;
+  const limits = { ...LIMITS, ...deps.limits };
+  const ipOf = (request: Request) => clientIp(request, deps.trustProxy ?? false);
 
   /** The Bearer header (tests, scripts) or else the session cookie (the browser). */
   function tokenOf(request: Request): { token: string | null; fromCookie: boolean } {
@@ -150,6 +153,9 @@ export function createAccountsApi(deps: ApiDeps) {
     async signup(request: Request): Promise<Response> {
       const input = await readBody(request, signupSchema);
       if (input instanceof Response) return input;
+      const ip = ipOf(request);
+      const refused = await checkLimits(db, [{ key: ip && `signup:ip:${ip}`, limit: limits.signupPerIp }], "Too many sign-ups");
+      if (refused) return refused;
       try {
         const passwordHash = await hashPassword(input.password);
         const { userId } = await createAccount(db, { name: input.name, email: input.email, passwordHash });
@@ -163,6 +169,17 @@ export function createAccountsApi(deps: ApiDeps) {
     async login(request: Request): Promise<Response> {
       const input = await readBody(request, loginSchema);
       if (input instanceof Response) return input;
+      const ip = ipOf(request);
+      // Checked before the password, so guessing costs an attempt even when the guess is right.
+      const refused = await checkLimits(
+        db,
+        [
+          { key: `login:email:${input.email}`, limit: limits.loginPerEmail },
+          { key: ip && `login:ip:${ip}`, limit: limits.loginPerIp },
+        ],
+        "Too many login attempts",
+      );
+      if (refused) return refused;
       const user = await findUserByEmail(db, input.email);
       const ok = user?.passwordHash
         ? await verifyPassword(input.password, user.passwordHash)

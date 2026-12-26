@@ -193,3 +193,20 @@ test("a cursor disappears for others when its owner comes back from offline with
   // a connection that dies silently is covered by the sync unit tests.)
   await expect.poll(same, { timeout: 10_000 }).toBe(true);
 });
+
+test("shows a clear page for an unknown address and for a board you cannot open", async ({ page, request }) => {
+  await page.goto("/no-such-page");
+  await expect(page.getByRole("heading", { name: "Page not found" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Go to your boards" })).toBeVisible();
+
+  const mine = await newSession(request);
+  const theirs = await newSession(request);
+  await page.goto(`/board/${theirs.board_id}?token=${mine.editor_token}`);
+  const alert = page.getByRole("alert");
+  await expect(alert.getByRole("heading", { name: "You cannot open this board" })).toBeVisible();
+  await expect(alert.getByRole("link", { name: "Log in with another account" })).toHaveAttribute(
+    "href",
+    `/login?next=${encodeURIComponent(`/board/${theirs.board_id}`)}`,
+  );
+  await expect(page.locator("canvas")).toHaveCount(0);
+});

@@ -21,6 +21,8 @@ export interface Identity {
 export interface SyncState {
   /** denied = the server refused us, so we stop retrying. */
   connection: "connecting" | "online" | "offline" | "denied";
+  /** The server's reason, when connection is denied. */
+  deniedReason: string | null;
   /** True when every local edit is in the server's database. */
   saved: boolean;
   /** True when edits are also kept on this device, so closing the tab does not lose them. */
@@ -62,6 +64,7 @@ export class BoardClient {
   readonly awareness: Awareness;
   state: SyncState = {
     connection: "offline",
+    deniedReason: null,
     saved: true,
     onDevice: false,
     refused: false,
@@ -131,7 +134,7 @@ export class BoardClient {
       }
     };
     socket.onclose = (event) => {
-      if (this.socket === socket) this.onClosed(event.code);
+      if (this.socket === socket) this.onClosed(event.code, event.reason);
     };
   }
 
@@ -274,7 +277,7 @@ export class BoardClient {
     this.setState({ onDevice: false });
   }
 
-  private onClosed(code: number): void {
+  private onClosed(code: number, reason = ""): void {
     this.socket = null;
     const others = [...this.awareness.getStates().keys()].filter((id) => id !== this.doc.clientID);
     removeAwarenessStates(this.awareness, others, this);
@@ -284,7 +287,7 @@ export class BoardClient {
       const store = this.store;
       this.store = undefined;
       if (store) void this.queue(() => store.clear());
-      this.setState({ connection: "denied", onDevice: false });
+      this.setState({ connection: "denied", deniedReason: reason || null, onDevice: false });
       return;
     }
     this.setState({ connection: "offline" });

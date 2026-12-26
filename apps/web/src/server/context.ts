@@ -31,6 +31,8 @@ function deps(): ApiDeps {
       internalSecret: env.INTERNAL_SECRET,
       syncHttpUrl: env.SYNC_HTTP_URL,
       evalHooks: env.ENABLE_EVAL_HOOKS,
+      trustProxy: env.TRUST_PROXY,
+      aiDailyTokenLimit: env.AI_DAILY_TOKEN_LIMIT,
     };
   }
   return store.mirroDeps;

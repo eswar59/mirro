@@ -12,6 +12,13 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((value) => value === "true"),
+  // "true" only behind a proxy that sets X-Forwarded-For (the host). Then per-IP limits apply.
+  TRUST_PROXY: z
+    .string()
+    .optional()
+    .transform((value) => value === "true"),
+  // The most AI tokens (input + output) all boards may use per UTC day. About $1 a day on a small model.
+  AI_DAILY_TOKEN_LIMIT: z.coerce.number().int().positive().default(2_000_000),
   // Only the AI worker uses these. Without a key, AI jobs fail with a clear message.
   GEMINI_API_KEY: z
     .string()

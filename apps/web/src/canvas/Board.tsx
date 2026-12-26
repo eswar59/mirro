@@ -218,6 +218,8 @@ function Workspace({
     show(objectId);
   };
 
+  if (state.connection === "denied") return <Denied boardId={boardId} reason={state.deniedReason} />;
+
   return (
     <div className="board">
       <Canvas client={preview ? undefined : client} editor={shown} />
@@ -487,8 +489,20 @@ function SelectionBar({ editor }: { editor: BoardEditor }) {
   );
 }
 
+function Denied({ boardId, reason }: { boardId: string; reason: string | null }) {
+  const next = encodeURIComponent(`/board/${boardId}`);
+  return (
+    <main className="message" role="alert">
+      <h1>You cannot open this board</h1>
+      <p>{reason ?? "You do not have access to this board."}</p>
+      <p>
+        <a href={`/login?next=${next}`}>Log in with another account</a> · <a href="/boards">Your boards</a>
+      </p>
+    </main>
+  );
+}
+
 function statusText({ connection, saved, onDevice }: SyncState): string {
-  if (connection === "denied") return "You do not have access to this board";
   if (connection === "online") return saved ? "Saved" : "Syncing…";
   const where = connection === "connecting" ? "Connecting…" : "Offline";
   if (saved) return where;

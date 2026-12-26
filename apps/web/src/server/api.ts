@@ -1,7 +1,8 @@
 import { type Access, AccessError, bearerToken, requireAccess, signToken } from "@mirro/auth";
-import { type AiJob, type Db, countActiveJobs, createEvalBoard, enqueueJob, getJob } from "@mirro/db";
-import { JOB_PERMISSION, type Permission, clusterRequestSchema, critiqueRequestSchema, diagramRequestSchema } from "@mirro/shared";
+import { type AiJob, type Db, type JobInput, countActiveJobs, createEvalBoard, enqueueJob, getJob } from "@mirro/db";
+import { DAILY_AI_LIMIT_REACHED, JOB_PERMISSION, type JobKind, type Permission, clusterRequestSchema, critiqueRequestSchema, diagramRequestSchema } from "@mirro/shared";
 import { problem } from "./http";
+import { LIMITS, type Limits, aiBudgetLeft, checkLimits, clientIp } from "./limits";
 
 export interface ApiDeps {
   db: Db;
@@ -9,6 +10,11 @@ export interface ApiDeps {
   internalSecret: string;
   syncHttpUrl: string;
   evalHooks: boolean;
+  /** Behind a proxy that sets X-Forwarded-For: per-IP limits apply. */
+  trustProxy?: boolean;
+  aiDailyTokenLimit?: number;
+  /** Tests make some limits small. */
+  limits?: Partial<Limits>;
 }
 
 const SYNC_TIMEOUT_MS = 15_000;
@@ -17,6 +23,32 @@ export const MAX_ACTIVE_JOBS = 3;
 
 /** The REST API as plain functions, so tests can call it without starting Next.js. */
 export function createApi(deps: ApiDeps) {
+  const limits = { ...LIMITS, ...deps.limits };
+
+  /**
+   * Every AI job passes here: the board's queue, the person's hourly limit and
+   * the day's AI budget, in that order, before anything is queued.
+   */
+  async function startJob(
+    access: Access,
+    boardId: string,
+    job: { kind: JobKind; prompt: string; input?: JobInput },
+  ): Promise<Response> {
+    if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
+      return problem(429, "The AI is busy with this board. Wait for a job to finish.");
+    }
+    const refused = await checkLimits(
+      deps.db,
+      [{ key: `ai:user:${access.userId}`, limit: limits.aiJobsPerUser }],
+      "You have asked the AI for a lot this hour",
+    );
+    if (refused) return refused;
+    if (!(await aiBudgetLeft(deps.db, deps.aiDailyTokenLimit ?? Number.POSITIVE_INFINITY))) {
+      return problem(429, DAILY_AI_LIMIT_REACHED);
+    }
+    const queued = await enqueueJob(deps.db, { boardId, userId: access.userId, ...job });
+    return Response.json(publicJob(queued), { status: 202 });
+  }
   /** The role check shared by every board endpoint. A Response means "refused". */
   async function authorize(
     request: Request,
@@ -67,8 +99,11 @@ export function createApi(deps: ApiDeps) {
   }
 
   return {
-    async createEvalSession(): Promise<Response> {
+    async createEvalSession(request: Request): Promise<Response> {
       if (!deps.evalHooks) return problem(404, "Not found");
+      const ip = clientIp(request, deps.trustProxy ?? false);
+      const refused = await checkLimits(deps.db, [{ key: ip && `eval:ip:${ip}`, limit: limits.evalPerIp }]);
+      if (refused) return refused;
       const { boardId, userIds } = await createEvalBoard(deps.db);
       const sign = (userId: string) => signToken(userId, deps.authSecret);
       return Response.json(
@@ -98,16 +133,7 @@ export function createApi(deps: ApiDeps) {
       if (access instanceof Response) return access;
       const input = diagramRequestSchema.safeParse(await request.json().catch(() => null));
       if (!input.success) return problem(400, "Send { prompt } with 3 to 1000 characters");
-      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
-        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
-      }
-      const job = await enqueueJob(deps.db, {
-        boardId,
-        userId: access.userId,
-        kind: "diagram",
-        prompt: input.data.prompt,
-      });
-      return Response.json(publicJob(job), { status: 202 });
+      return startJob(access, boardId, { kind: "diagram", prompt: input.data.prompt });
     },
 
     /** Queues sorting the given sticky notes into themes. The worker checks which still exist. */
@@ -116,34 +142,15 @@ export function createApi(deps: ApiDeps) {
       if (access instanceof Response) return access;
       const input = clusterRequestSchema.safeParse(await request.json().catch(() => null));
       if (!input.success) return problem(400, "Send { note_ids } with 2 to 100 sticky note ids");
-      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
-        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
-      }
       const noteIds = input.data.note_ids;
-      const job = await enqueueJob(deps.db, {
-        boardId,
-        userId: access.userId,
-        kind: "cluster",
-        prompt: `Group ${noteIds.length} sticky notes`,
-        input: { noteIds },
-      });
-      return Response.json(publicJob(job), { status: 202 });
+      return startJob(access, boardId, { kind: "cluster", prompt: `Group ${noteIds.length} sticky notes`, input: { noteIds } });
     },
 
     /** Queues a summary of the whole board. The worker reads the board itself. */
     async createSummaryJob(request: Request, boardId: string): Promise<Response> {
       const access = await authorize(request, boardId, "edit");
       if (access instanceof Response) return access;
-      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
-        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
-      }
-      const job = await enqueueJob(deps.db, {
-        boardId,
-        userId: access.userId,
-        kind: "summary",
-        prompt: "Summarize the board",
-      });
-      return Response.json(publicJob(job), { status: 202 });
+      return startJob(access, boardId, { kind: "summary", prompt: "Summarize the board" });
     },
 
     /** Queues a review of the design. It only leaves comments, so commenters may ask too. */
@@ -152,18 +159,9 @@ export function createApi(deps: ApiDeps) {
       if (access instanceof Response) return access;
       const input = critiqueRequestSchema.safeParse((await request.json().catch(() => null)) ?? {});
       if (!input.success) return problem(400, "Send { focus } with at most 500 characters, or nothing");
-      if ((await countActiveJobs(deps.db, boardId)) >= MAX_ACTIVE_JOBS) {
-        return problem(429, "The AI is busy with this board. Wait for a job to finish.");
-      }
       const { focus } = input.data;
-      const job = await enqueueJob(deps.db, {
-        boardId,
-        userId: access.userId,
-        kind: "critique",
-        prompt: focus ? `Critique the design, focusing on: ${focus}` : "Critique the design",
-        input: { focus },
-      });
-      return Response.json(publicJob(job), { status: 202 });
+      const prompt = focus ? `Critique the design, focusing on: ${focus}` : "Critique the design";
+      return startJob(access, boardId, { kind: "critique", prompt, input: { focus } });
     },
 
     async getAiJob(request: Request, boardId: string, jobId: string): Promise<Response> {

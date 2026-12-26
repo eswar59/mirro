@@ -3,6 +3,7 @@ export * from "./boards";
 export * from "./client";
 export * from "./comments";
 export * from "./jobs";
+export * from "./limits";
 export * from "./members";
 export * from "./versions";
 export * as schema from "./schema";

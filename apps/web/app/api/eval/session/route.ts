@@ -1,5 +1,5 @@
 import { api } from "../../../../src/server/context";
 
-export function POST(): Promise<Response> {
-  return api().createEvalSession();
+export function POST(request: Request): Promise<Response> {
+  return api().createEvalSession(request);
 }

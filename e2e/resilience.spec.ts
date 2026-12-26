@@ -3,8 +3,13 @@ import { add, canCrashSync, crashSync, draw, expectCount, list, newSession, open
 
 // These crash the sync server, so they run one at a time, after every other test (see playwright.config.ts).
 test.describe.configure({ mode: "serial" });
+// No action may hang silently until the whole test times out.
+test.use({ actionTimeout: 30_000 });
 
 const SOAK_SECONDS = Number(process.env.E2E_SOAK_SECONDS ?? 15);
+const SOAK_CLIENTS = Number(process.env.E2E_SOAK_CLIENTS ?? 4);
+/** Time between one person's actions. A long run needs it, or the board fills with thousands of shapes. */
+const SOAK_PAUSE_MS = Number(process.env.E2E_SOAK_PAUSE_MS ?? 0);
 
 /** A small seeded random generator (mulberry32), so a failing run can be repeated with E2E_SEED. */
 function seeded(seed: number): () => number {
@@ -51,12 +56,12 @@ test("a longer run: random edits, people dropping offline, a crash, and everyone
   browser,
   request,
 }) => {
-  test.setTimeout(SOAK_SECONDS * 1_000 + 120_000);
+  test.setTimeout(SOAK_SECONDS * 1_000 + 120_000 + SOAK_CLIENTS * 30_000);
   const seed = Number(process.env.E2E_SEED ?? Date.now() % 1_000_000_000);
   test.info().annotations.push({ type: "seed", description: String(seed) });
   const session = await newSession(request);
   const pages = await Promise.all(
-    (["owner", "editor", "owner", "editor"] as const).map((role) => open(browser, session, role)),
+    Array.from({ length: SOAK_CLIENTS }, (_, i) => open(browser, session, i % 2 ? "editor" : "owner")),
   );
   const crash = await canCrashSync();
   const stopAt = Date.now() + SOAK_SECONDS * 1_000;
@@ -82,6 +87,7 @@ test("a longer run: random edits, people dropping offline, a crash, and everyone
         await page.waitForTimeout(500 + random() * 1_500);
         await page.context().setOffline(false);
       }
+      if (SOAK_PAUSE_MS) await page.waitForTimeout(SOAK_PAUSE_MS * (0.5 + random()));
     }
   }
 
@@ -90,7 +96,7 @@ test("a longer run: random edits, people dropping offline, a crash, and everyone
       const response = await add(request, session, { type: "sticky", x: Math.floor(random() * 1_000), y: 600 });
       // Refused while the server is down: not counted.
       if (response.ok()) created++;
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, Math.max(300, SOAK_PAUSE_MS)));
     }
   }
 
@@ -115,6 +121,7 @@ test("a longer run: random edits, people dropping offline, a crash, and everyone
   for (const page of pages) await settled(page);
   for (const page of pages) await expectCount(page, created);
   expect(await list(request, session)).toHaveLength(created);
+  test.info().annotations.push({ type: "objects", description: String(created) });
   await expect
     .poll(async () => {
       // The canvas bitmap itself: a screenshot would also catch the toolbar on top, which differs by role.
