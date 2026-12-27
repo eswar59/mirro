@@ -28,7 +28,18 @@ export async function startSyncServer(options: SyncServerOptions) {
   const connections = new Connections();
   const accessCheckMs = options.accessCheckMs ?? 60_000;
   const http = createServer(createHttpHandler({ db, rooms, connections, internalSecret }));
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
+  const sockets = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_MESSAGE_BYTES,
+    // A board's first download is mostly repeated field names: compressed it is about 3x smaller.
+    // Small messages (cursors, single edits) are sent as they are, so they gain no delay.
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { level: 3 },
+      serverNoContextTakeover: true,
+      clientNoContextTakeover: true,
+    },
+  });
 
   http.on("upgrade", (req, socket, head) => {
     const match = /^\/boards\/([\w-]+)$/.exec(new URL(req.url ?? "/", "http://sync").pathname);

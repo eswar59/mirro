@@ -59,6 +59,8 @@ test("the AI groups selected sticky notes into themes, and undo puts them back",
   const before = await list();
 
   const ana = await open(browser, session, "owner");
+  // "Saved" can show a moment before the board's contents arrive over a slow network.
+  await expectCount(ana, texts.length);
   await ana.keyboard.press("Control+A");
   await ana.getByRole("button", { name: "AI", exact: true }).click();
   await expect(ana.getByText("6 sticky notes selected.")).toBeVisible();

@@ -6,6 +6,7 @@ import { type Role, createObject, deleteObject, getObject, listObjects, updateOb
 import { BoardClient, type LocalStore, Message, encodeMessage, indexedDbStore } from "@mirro/sync-client";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocket as NodeWebSocket } from "ws";
 import * as Y from "yjs";
 import { type SyncServerOptions, startSyncServer } from "../src/server";
 
@@ -379,6 +380,13 @@ describe("robustness", () => {
   it("requires the internal secret", async () => {
     expect((await internal({}, "wrong")).status).toBe(401);
     expect((await internal()).status).toBe(200);
+  });
+
+  it("compresses large messages when the browser offers it", async () => {
+    const socket = new NodeWebSocket(`ws://localhost:${server.port}/boards/${boardId}`);
+    await new Promise((resolve, reject) => socket.once("open", resolve).once("error", reject));
+    expect(socket.extensions).toContain("permessage-deflate");
+    socket.close();
   });
 
   it("reports database health", async () => {
