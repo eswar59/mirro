@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": "24.x"
   },
   "workspaces": [
     "apps/*",
@@ -22,7 +22,10 @@
     "db:migrate": "npm run migrate -w @mirro/db",
     "e2e:crash": "playwright test --project crash --no-deps",
     "e2e:perf": "playwright test --project perf --no-deps",
-    "seed": "tsx scripts/seed.ts"
+    "seed": "tsx scripts/seed.ts",
+    "start:web": "npm run start -w @mirro/web",
+    "start:sync": "npm run start -w @mirro/sync",
+    "heroku-postbuild": "if [ \"$MIRRO_SERVICE\" != sync ]; then npm run build; fi"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

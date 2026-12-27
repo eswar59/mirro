@@ -4,7 +4,11 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
   AUTH_SECRET: z.string().min(32),
   INTERNAL_SECRET: z.string().min(32),
-  SYNC_HTTP_URL: z.string().url().default("http://localhost:4001"),
+  // Hosts may give a private address without a scheme ("mirro-sync:10000").
+  SYNC_HTTP_URL: z.preprocess(
+    (value) => (typeof value === "string" && value && !value.includes("://") ? `http://${value}` : value),
+    z.string().url().default("http://localhost:4001"),
+  ),
   SYNC_WS_URL: z.string().url().default("ws://localhost:4001"),
   SYNC_PORT: z.coerce.number().int().positive().default(4001),
   // Only the exact string "true" turns the hooks on, so a typo fails safe.
@@ -34,7 +38,8 @@ export type Env = z.infer<typeof envSchema>;
 
 /** Reads settings, or throws one error naming every bad variable (never its value). */
 export function parseEnv(source: Record<string, string | undefined>): Env {
-  const result = envSchema.safeParse(source);
+  // Hosts like Heroku choose the port and pass it as PORT.
+  const result = envSchema.safeParse({ ...source, SYNC_PORT: source.SYNC_PORT ?? source.PORT });
   if (result.success) return result.data;
   const problems = result.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`);
   throw new Error(`Invalid environment variables:\n${problems.join("\n")}`);

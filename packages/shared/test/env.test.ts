@@ -39,4 +39,16 @@ describe("parseEnv", () => {
       GEMINI_MODEL: "gemini-3.5-flash-lite",
     });
   });
+
+  it("adds http:// to a sync address given without a scheme", () => {
+    expect(parseEnv({ ...valid, SYNC_HTTP_URL: "mirro-sync-ab12:10000" }).SYNC_HTTP_URL).toBe("http://mirro-sync-ab12:10000");
+    expect(parseEnv({ ...valid, SYNC_HTTP_URL: "https://sync.example" }).SYNC_HTTP_URL).toBe("https://sync.example");
+    expect(parseEnv(valid).SYNC_HTTP_URL).toBe("http://localhost:4001");
+  });
+
+  it("listens on the host's PORT unless SYNC_PORT is set", () => {
+    expect(parseEnv({ ...valid, PORT: "5123" }).SYNC_PORT).toBe(5123);
+    expect(parseEnv({ ...valid, PORT: "5123", SYNC_PORT: "4002" }).SYNC_PORT).toBe(4002);
+    expect(parseEnv(valid).SYNC_PORT).toBe(4001);
+  });
 });
