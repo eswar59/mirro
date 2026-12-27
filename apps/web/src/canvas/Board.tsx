@@ -76,11 +76,14 @@ export function Board({
   boardId,
   syncUrl,
   sessionToken,
+  initialState,
 }: {
   boardId: string;
   syncUrl: string;
   /** From the login cookie, when the visitor is logged in. A ?token= link wins over it. */
   sessionToken: string | null;
+  /** The board as the server had it when the page was made (base64), or null. */
+  initialState: string | null;
 }) {
   const [session, setSession] = useState<Session | null>(null);
   const [missingToken, setMissingToken] = useState(false);
@@ -96,6 +99,7 @@ export function Board({
     }
     const store = typeof indexedDB === "undefined" ? undefined : indexedDbStore(boardId);
     const client = new BoardClient({ url: syncUrl, boardId, token, store });
+    if (initialState) client.seed(Uint8Array.from(atob(initialState), (c) => c.charCodeAt(0)));
     const editor = new BoardEditor(client.doc);
     let reopening = false;
     const stop = client.subscribe(() => {
@@ -114,7 +118,7 @@ export function Board({
       editor.destroy();
       client.destroy();
     };
-  }, [boardId, syncUrl, sessionToken, generation]);
+  }, [boardId, syncUrl, sessionToken, initialState, generation]);
 
   if (missingToken) {
     return (

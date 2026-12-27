@@ -16,6 +16,7 @@ import {
   versionInputSchema,
 } from "@mirro/shared";
 import { sql } from "drizzle-orm";
+import * as Y from "yjs";
 import { ZodError, z } from "zod";
 import type { Connections } from "./connections";
 import type { Rooms } from "./rooms";
@@ -86,6 +87,14 @@ async function route(req: IncomingMessage, { db, rooms, connections, internalSec
   if (restore && req.method === "POST") {
     const { by } = byUser.parse(await readJson(req));
     return restoreVersion(db, rooms, restore[1]!, restore[2]!, by);
+  }
+  // The whole board, so the web app can put it in the page and the browser draws before its WebSocket is open.
+  const state = /^\/internal\/boards\/([\w-]+)\/state$/.exec(path);
+  if (state && req.method === "GET") {
+    return rooms.use(state[1]!, async ({ doc }) => ({
+      status: 200,
+      body: { state: Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64") },
+    }));
   }
   const run = /^\/internal\/boards\/([\w-]+)\/ai-runs$/.exec(path);
   if (run && req.method === "POST") {

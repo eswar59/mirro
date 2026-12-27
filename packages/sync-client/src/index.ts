@@ -138,6 +138,14 @@ export class BoardClient {
     };
   }
 
+  /**
+   * Applies the board as the server sent it in the page, so it can be drawn before the
+   * WebSocket is open. Treated like an update from the server: kept, never sent back.
+   */
+  seed(update: Uint8Array): void {
+    Y.applyUpdate(this.doc, update, this);
+  }
+
   /** Go offline. Local edits still work and merge on the next connect(). */
   disconnect(): void {
     this.stopped = true;

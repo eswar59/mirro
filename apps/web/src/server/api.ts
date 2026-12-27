@@ -18,6 +18,10 @@ export interface ApiDeps {
 }
 
 const SYNC_TIMEOUT_MS = 15_000;
+/** Bigger boards are not put in the page; they load over the WebSocket only. */
+export const MAX_PAGE_STATE_CHARS = 4 * 1024 * 1024;
+/** The page waits at most this long for the board; after that it is sent without it. */
+const PAGE_STATE_TIMEOUT_MS = 2_000;
 /** Jobs waiting or running on one board. More are refused, so nobody can run up the AI bill. */
 export const MAX_ACTIVE_JOBS = 3;
 
@@ -99,6 +103,30 @@ export function createApi(deps: ApiDeps) {
   }
 
   return {
+    /**
+     * The whole board as base64, for the board page to send with the HTML, so the browser
+     * draws before its WebSocket is open. Same check as the WebSocket. Null when the token
+     * cannot read the board, the board is too big, or the sync server does not answer:
+     * the page then works as before.
+     */
+    async boardState(token: string | null, boardId: string): Promise<string | null> {
+      if (!token) return null;
+      try {
+        await requireAccess(deps.db, deps.authSecret, token, boardId, "read");
+        const response = await fetch(`${deps.syncHttpUrl}/internal/boards/${encodeURIComponent(boardId)}/state`, {
+          headers: { authorization: `Bearer ${deps.internalSecret}` },
+          cache: "no-store",
+          signal: AbortSignal.timeout(PAGE_STATE_TIMEOUT_MS),
+        });
+        if (!response.ok) return null;
+        const { state } = (await response.json()) as { state?: unknown };
+        return typeof state === "string" && state.length <= MAX_PAGE_STATE_CHARS ? state : null;
+      } catch (error) {
+        if (!(error instanceof AccessError)) console.error("Board state for the page failed:", error);
+        return null;
+      }
+    },
+
     async createEvalSession(request: Request): Promise<Response> {
       if (!deps.evalHooks) return problem(404, "Not found");
       const ip = clientIp(request, deps.trustProxy ?? false);

@@ -1,8 +1,9 @@
 import { type Db, claimJob, finishCritique, getJob } from "@mirro/db";
 import { createTestDb } from "@mirro/db/testing";
-import { type BoardObject, getObject } from "@mirro/shared";
+import { type BoardObject, getObject, listObjects } from "@mirro/shared";
 import { startSyncServer } from "@mirro/sync/server";
 import { BoardClient } from "@mirro/sync-client";
+import * as Y from "yjs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Api, MAX_ACTIVE_JOBS, createApi } from "../src/server/api";
 import { type CommentsApi, createCommentsApi } from "../src/server/comments";
@@ -96,6 +97,28 @@ describe("eval session", () => {
 
   it("does not exist when the flag is off", async () => {
     expect((await makeApi({ evalHooks: false }).createEvalSession(request(null, "POST"))).status).toBe(404);
+  });
+});
+
+describe("board in the page", () => {
+  it("gives the board to anyone who may read it, and nothing to anyone else", async () => {
+    await create(sticky);
+    const state = await api.boardState(session.viewer_token, session.board_id);
+    const copy = new Y.Doc();
+    Y.applyUpdate(copy, Buffer.from(state!, "base64"));
+    expect(listObjects(copy).map((o) => o.text)).toEqual(["hi"]);
+
+    const other = (await (await api.createEvalSession(request(null, "POST"))).json()) as Session;
+    expect(await api.boardState(other.owner_token, session.board_id)).toBeNull();
+    expect(await api.boardState("forged", session.board_id)).toBeNull();
+    expect(await api.boardState(null, session.board_id)).toBeNull();
+    expect(await api.boardState(session.viewer_token, "no-such-board")).toBeNull();
+  });
+
+  it("sends the page without the board when the sync server does not answer", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const offline = makeApi({ syncHttpUrl: "http://localhost:1" });
+    expect(await offline.boardState(session.viewer_token, session.board_id)).toBeNull();
   });
 });
 

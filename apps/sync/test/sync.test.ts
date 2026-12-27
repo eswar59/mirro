@@ -377,6 +377,43 @@ describe("robustness", () => {
     expect(good.state.connection).toBe("online");
   });
 
+  it("gives the whole board to our services, and only to them", async () => {
+    const ana = await online("editor");
+    createObject(ana.doc, { type: "sticky", text: "in the page" });
+    await until(() => ana.state.saved);
+    const url = `http://localhost:${server.port}/internal/boards/${boardId}/state`;
+    expect((await fetch(url, { headers: { authorization: "Bearer wrong" } })).status).toBe(401);
+    const response = await fetch(url, { headers: { authorization: `Bearer ${internalSecret}` } });
+    const { state } = (await response.json()) as { state: string };
+    const copy = new Y.Doc();
+    Y.applyUpdate(copy, Buffer.from(state, "base64"));
+    expect(listObjects(copy).map((o) => o.text)).toEqual(["in the page"]);
+  });
+
+  it("a board seeded from the page is drawn at once, never sent back, and a viewer is not refused", async () => {
+    const ana = await online("editor");
+    for (let i = 0; i < 3; i++) createObject(ana.doc, { type: "sticky", text: `note ${i}` });
+    await until(() => ana.state.saved);
+    const rowsBefore = await savedRows();
+
+    const viewer = new BoardClient({
+      url: `ws://localhost:${server.port}`,
+      boardId,
+      token: await signToken(userIds.viewer, authSecret),
+    });
+    clients.push(viewer);
+    viewer.seed(Y.encodeStateAsUpdate(ana.doc));
+    expect(count(viewer)).toBe(3);
+    expect(viewer.state.saved).toBe(true);
+    viewer.connect();
+    await until(() => viewer.state.connection === "online");
+    createObject(ana.doc, { type: "sticky", text: "after the page" });
+    await until(() => count(viewer) === 4 && ana.state.saved);
+    expect(viewer.state.refused).toBe(false);
+    expect(viewer.state.saved).toBe(true);
+    expect(await savedRows()).toBe(rowsBefore + 1);
+  });
+
   it("requires the internal secret", async () => {
     expect((await internal({}, "wrong")).status).toBe(401);
     expect((await internal()).status).toBe(200);
