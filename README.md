@@ -159,24 +159,29 @@ Per-IP limits apply only with `TRUST_PROXY=true`. The object endpoints and the W
 
 ## Measured results
 
-**2,000 objects** (`npm run e2e:perf`):
+**2,000 objects on the live site** (`npm run e2e:perf` with `E2E_BASE_URL`, 27 Dec 2026). Each load is a new visitor with nothing cached, timed from opening the link until all 2,000 objects are on the canvas:
 
-| Measure | Result |
-|---|---|
-| Board load, 2,000 objects, local machine (25 Dec) | 1.1 s (median of 3 loads: 1.39, 1.11, 0.89 s) |
-| Board load, 2,000 objects, live site measured from India (27 Dec) | 4.3 s (median of 3) |
-| Panning at zoom 1, 0.25 and 0.1 | 60 fps (95% of frames under 17 ms) |
-| Panning with the CPU slowed 4× | 52–53 fps |
+| Measured from | Board load (median of 3) | Panning at zoom 1, 0.25, 0.1 | Panning, CPU slowed 4× |
+|---|---|---|---|
+| GitHub's servers (the `perf-live` job) | **1.16 s** (1.16, 1.14, 1.19) | 60 fps | 60 fps |
+| A home connection in India | **1.51 s** (1.51, 1.53, 1.46) | 60 fps | 58–59 fps |
+
+The servers are in Heroku's EU region. To rerun from GitHub: **Actions → perf-live → Run workflow**.
+
+**How it got under 2 s.** The first live measurement was 2.3 s from GitHub and 4.3 s from India. Two changes fixed it:
+- **The board comes with the page.** The page now includes the board's data (after the same access check as the WebSocket), so the browser draws as soon as its JavaScript runs. Before, drawing waited for a second secure connection (to the sync server), a login check and the board request, each a round trip to Europe. The WebSocket now only catches up on later changes.
+- **WebSocket compression** for large messages: a 2,000-object board is 3× smaller (110 KB instead of 344 KB).
 
 **Why the live load is slower from India.** The servers run in Heroku's EU region (the closest of the two standard regions). From India each round trip takes about 0.17 s, and each new secure connection about 0.45 s before any data. The load needs one connection for the page, one for the sync server, two round trips for the login check and the board request, and about 0.7 s to download the board (110 KB with WebSocket compression, down from 428 KB). That is about 3 s of network time before the browser draws. Panning speed depends only on the browser, so the fps numbers above apply to the live site too.
 
-**Live site checks** (27 Dec): the eval flow (session, create, patch, list, roles, 50 parallel creates), and all 17 main browser tests, including 6 browsers editing at once, offline merges and all four AI features with real Gemini, pass against the live URL.
+**Live site checks** (27 Dec): the eval flow (session, create, patch, list, roles, 50 parallel creates) and the main browser tests, including 6 browsers editing at once, offline merges and all four AI features with real Gemini, pass against the live URL.
 
 **Soak test** (local, 26 Dec 2026): 10 browser tabs and a REST client editing one board for 30 minutes, with the sync server killed and restarted halfway. At the end all 10 tabs showed the same 1,894 objects, the REST list matched, and the canvases were pixel-identical. Server memory stayed flat (sync 79–131 MB, worker under 75 MB).
 
 ## Known limits
 
-- The live site runs in one region (Heroku EU), so a 2,000-object board loads in 1.1 s on a local machine but about 4.3 s from India (see [Measured results](#measured-results)).
+- The live site runs in one region (Heroku EU): visitors far from Europe wait longer for the first load (1.5 s from India for 2,000 objects).
+- Boards bigger than about 3 MB are not sent with the page; they load over the WebSocket only, which is slower.
 - One sync server process holds the live boards. Running several would need routing each board to one process (see [ARCHITECTURE.md](ARCHITECTURE.md#trade-offs)).
 - REST creates are not idempotent (above).
 - The AI daily budget is a soft limit: jobs running in parallel near the limit can go slightly over.

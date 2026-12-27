@@ -97,7 +97,9 @@ What happens when two people change the same thing at the same moment:
 
 Each open board is a **room**: the Yjs document in memory, the list of connections, and the cursors.
 
-**Joining a board:**
+**Opening a board:** the board page itself carries the board's data. The web app checks the visitor's token with the same `requireAccess` the WebSocket uses, asks the sync server for the board (`GET /internal/boards/{id}/state`, which also loads it into memory), and puts it in the page. The browser applies it as if it came from the server (never sent back, never an unsaved edit) and draws at once. If anything fails, or the board is bigger than about 3 MB, the page comes without it and the board arrives over the WebSocket as below. This removes several round trips before the first draw (see [README](README.md#measured-results)).
+
+**Joining a board (the WebSocket):**
 
 1. The browser opens a WebSocket to `/boards/<id>` and sends its login token as the first message.
 2. The server checks the token and the person's role (`requireAccess`), then sends `Ready` with the role and name. Bad token, stranger or unknown board: the socket is closed with a code (4401, 4403, 4404) and a reason, and the browser shows "You cannot open this board".
@@ -252,7 +254,7 @@ The canvas is HTML5 Canvas 2D:
 - **Simple drawing when zoomed out:** below 20% zoom, objects are drawn as plain rectangles and lines, without text or details.
 - **One frame at a time:** changes mark the canvas dirty and it redraws on the next animation frame, never more than once per frame.
 
-Measured on a 2,000-object board: 1.1 s to load, 60 fps while panning ([README](README.md#measured-results)).
+Measured on the live site with a 2,000-object board: 1.16 s to load from GitHub's servers, 1.5 s from India, 60 fps while panning ([README](README.md#measured-results)).
 
 ## Trade-offs
 
