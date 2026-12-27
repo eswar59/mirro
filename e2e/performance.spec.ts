@@ -62,6 +62,7 @@ test(`a ${COUNT}-object board loads in under 2 s and pans smoothly`, async ({ br
     loads.push(Date.now() - started);
   }
   const loadMs = [...loads].sort((a, b) => a - b)[1]!;
+  console.log(`Load times (ms): ${loads.join(", ")}; median ${loadMs}`);
   expect(loadMs).toBeLessThan(2000);
   page = page!;
 

@@ -1,0 +1,25 @@
+name: perf-live
+# Run by hand (Actions tab, "Run workflow"): measures the live site from GitHub's servers.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: The live site to measure
+        required: true
+        default: https://mirro-web-eswar-c49a3011b7e3.herokuapp.com
+jobs:
+  perf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test --project perf --no-deps --reporter=list
+        env:
+          E2E_BASE_URL: ${{ inputs.url }}
+      - if: always()
+        run: cat docs/performance-results.json || echo "No results file (the load-time check failed before panning was measured)."

@@ -2,7 +2,7 @@
 
 A realtime collaborative whiteboard with an AI facilitator. Several people draw on the same board at once, keep working offline, and ask the AI to draw diagrams, group sticky notes, summarize the board or review a design. Every AI change can be undone by anyone with one click.
 
-- **Live site:** _added after deployment_
+- **Live site:** https://mirro-web-eswar-c49a3011b7e3.herokuapp.com
 - **How it works inside:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ## Contents
@@ -15,11 +15,21 @@ A realtime collaborative whiteboard with an AI facilitator. Several people draw 
 6. [The REST API](#the-rest-api)
 7. [Measured results](#measured-results)
 8. [Known limits](#known-limits)
-9. [AI usage log](#ai-usage-log)
+9. [Deployment](#deployment)
+10. [AI usage log](#ai-usage-log)
 
 ## Try it
 
-**Test logins** (live site): _added after deployment_.
+**Test logins** (live site). All four share the [demo board](https://mirro-web-eswar-c49a3011b7e3.herokuapp.com/board/3fad3e7e-87a8-4c26-82fb-34ceb41086b1); log in, then open it from **Your boards**, or follow the link.
+
+| Role | Email | Password |
+|---|---|---|
+| Owner | owner@mirro-demo.example.com | mirro-owner-2026 |
+| Editor | editor@mirro-demo.example.com | mirro-editor-2026 |
+| Commenter | commenter@mirro-demo.example.com | mirro-commenter-2026 |
+| Viewer | viewer@mirro-demo.example.com | mirro-viewer-2026 |
+
+These are demo accounts made for testing. Log in with two of them in different browsers (or one normal and one private window) to see live editing, cursors, and what each role may do.
 
 **Without an account:** on the home page, press **Create a demo board**. You get one link per role (owner, editor, commenter, viewer). Open them in different windows or browsers to see live collaboration and what each role may do. This needs `ENABLE_EVAL_HOOKS=true`.
 
@@ -149,23 +159,45 @@ Per-IP limits apply only with `TRUST_PROXY=true`. The object endpoints and the W
 
 ## Measured results
 
-**2,000 objects** (`npm run e2e:perf`, local machine, 25 Dec 2026; the live-site numbers will be added after deployment):
+**2,000 objects** (`npm run e2e:perf`):
 
 | Measure | Result |
 |---|---|
-| Board load, 2,000 objects | 1.1 s (median of 3 loads: 1.39, 1.11, 0.89 s) |
+| Board load, 2,000 objects, local machine (25 Dec) | 1.1 s (median of 3 loads: 1.39, 1.11, 0.89 s) |
+| Board load, 2,000 objects, live site measured from India (27 Dec) | 4.3 s (median of 3) |
 | Panning at zoom 1, 0.25 and 0.1 | 60 fps (95% of frames under 17 ms) |
 | Panning with the CPU slowed 4× | 52–53 fps |
+
+**Why the live load is slower from India.** The servers run in Heroku's EU region (the closest of the two standard regions). From India each round trip takes about 0.17 s, and each new secure connection about 0.45 s before any data. The load needs one connection for the page, one for the sync server, two round trips for the login check and the board request, and about 0.7 s to download the board (110 KB with WebSocket compression, down from 428 KB). That is about 3 s of network time before the browser draws. Panning speed depends only on the browser, so the fps numbers above apply to the live site too.
+
+**Live site checks** (27 Dec): the eval flow (session, create, patch, list, roles, 50 parallel creates), and all 17 main browser tests, including 6 browsers editing at once, offline merges and all four AI features with real Gemini, pass against the live URL.
 
 **Soak test** (local, 26 Dec 2026): 10 browser tabs and a REST client editing one board for 30 minutes, with the sync server killed and restarted halfway. At the end all 10 tabs showed the same 1,894 objects, the REST list matched, and the canvases were pixel-identical. Server memory stayed flat (sync 79–131 MB, worker under 75 MB).
 
 ## Known limits
 
+- The live site runs in one region (Heroku EU), so a 2,000-object board loads in 1.1 s on a local machine but about 4.3 s from India (see [Measured results](#measured-results)).
 - One sync server process holds the live boards. Running several would need routing each board to one process (see [ARCHITECTURE.md](ARCHITECTURE.md#trade-offs)).
 - REST creates are not idempotent (above).
 - The AI daily budget is a soft limit: jobs running in parallel near the limit can go slightly over.
 - Rate limits use fixed windows, so up to twice the limit is possible around a window's edge.
 - Offline copies are kept per browser; clearing site data deletes changes that were never sent.
+
+## Deployment
+
+The live site runs on Heroku, as two apps built from this repo, plus Heroku Postgres:
+
+| Heroku app | Processes (see `Procfile`) |
+|---|---|
+| web | `web`: Next.js (`npm run start:web`); `worker`: the AI worker; `release`: `npm run db:migrate` before each release |
+| sync | `web`: the sync server (`MIRRO_SERVICE=sync` makes the same `Procfile` start it) |
+
+Settings beyond `.env.example`:
+- `MIRRO_SERVICE=sync` on the sync app.
+- `PGSSLMODE=no-verify` on both apps (Heroku Postgres needs SSL).
+- `NPM_CONFIG_PRODUCTION=false` on both apps (keeps the dev packages the start commands use).
+- `SYNC_HTTP_URL` and `SYNC_WS_URL` on the web app point at the sync app's public address (`https://` and `wss://`). Standard Heroku has no private network, so internal calls go over HTTPS with `INTERNAL_SECRET`.
+- Heroku sets `PORT`; the sync server listens on it.
 
 ## AI usage log
 
